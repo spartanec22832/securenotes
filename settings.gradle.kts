@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Secure Notes"
-include(":app")
+include(":app", ":crypto")
