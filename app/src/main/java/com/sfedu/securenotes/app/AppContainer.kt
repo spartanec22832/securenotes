@@ -1,7 +1,12 @@
 package com.sfedu.securenotes.app
 
 import android.content.Context
+import com.sfedu.securenotes.core.auth.PinVerifier
+import com.sfedu.securenotes.core.auth.VaultProvisioningManager
+import com.sfedu.securenotes.core.auth.VaultStateRepository
+import com.sfedu.securenotes.core.auth.vaultStateDataStore
 import com.sfedu.securenotes.core.database.AppDatabase
+import com.sfedu.securenotes.crypto.api.KeyAdministration
 import com.sfedu.securenotes.data.repository.RoomCategoryRepository
 import com.sfedu.securenotes.data.repository.RoomNoteRepository
 import com.sfedu.securenotes.data.repository.RoomTransactionRunner
@@ -58,4 +63,27 @@ internal class AppContainer(context: Context) {
     val searchNotesUseCase: SearchNotesUseCase by lazy {
         SearchNotesUseCase(noteRepository = roomNoteRepository)
     }
+
+    val pinVerifier: PinVerifier by lazy {
+        PinVerifier()
+    }
+
+    val vaultStateRepository: VaultStateRepository by lazy {
+        VaultStateRepository(dataStore = appContext.vaultStateDataStore())
+    }
+
+    /**
+     * Создаёт [VaultProvisioningManager] поверх переданной реализации [KeyAdministration]
+     * (в продакшене передаётся `CryptoFactory.create(appContext).keys` после SN-34).
+     */
+    fun createVaultProvisioningManager(
+        keyAdministration: KeyAdministration
+    ): VaultProvisioningManager =
+        VaultProvisioningManager(
+            stateRepository = vaultStateRepository,
+            pinVerifier = pinVerifier,
+            noteDao = database.noteDao(),
+            categoryDao = database.categoryDao(),
+            keyAdministration = keyAdministration
+        )
 }

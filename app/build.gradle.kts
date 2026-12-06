@@ -77,6 +77,7 @@ dependencies {
     // Android Keystore, EncryptedSharedPreferences
     implementation("androidx.biometric:biometric:1.2.0-alpha05")
     implementation("androidx.security:security-crypto-ktx:1.1.0-alpha06")
+    implementation(libs.androidx.datastore.preferences)
 
     // Рендеринг Markdown в Compose
     implementation("com.github.jeziellago:compose-markdown:0.5.0")
