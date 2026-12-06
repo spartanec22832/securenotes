@@ -1,20 +1,18 @@
 package com.sfedu.securenotes.data.repository
 
-import android.database.SQLException
-import android.database.sqlite.SQLiteConstraintException
-import android.database.sqlite.SQLiteException
 import com.sfedu.securenotes.data.local.CategoryDao
 import com.sfedu.securenotes.data.local.NoteDao
 import com.sfedu.securenotes.domain.model.AppFailure
 import com.sfedu.securenotes.domain.model.AppResult
 import com.sfedu.securenotes.domain.model.CreateNoteInput
 import com.sfedu.securenotes.domain.model.NoteBodySnapshot
+import com.sfedu.securenotes.domain.model.NoteFilter
+import com.sfedu.securenotes.domain.model.NoteSortOrder
 import com.sfedu.securenotes.domain.model.NoteSummary
 import com.sfedu.securenotes.domain.repository.NoteRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import java.io.IOException
 import java.util.UUID
 
 /**
@@ -29,14 +27,63 @@ internal class RoomNoteRepository(
 ) : NoteRepository {
 
     override fun observeSummaries(): Flow<List<NoteSummary>> =
-        noteDao.observeAllMetadata().map { metadataList ->
-            metadataList.map { it.toDomain() }
+        observeSummaries(filter = NoteFilter(), sortOrder = NoteSortOrder())
+
+    override fun observeSummaries(sortOrder: NoteSortOrder): Flow<List<NoteSummary>> =
+        observeSummaries(filter = NoteFilter(), sortOrder = sortOrder)
+
+    override fun observeSummaries(
+        filter: NoteFilter,
+        sortOrder: NoteSortOrder
+    ): Flow<List<NoteSummary>> {
+        val source = when {
+            filter.categoryId != null && filter.favoritesOnly ->
+                noteDao.observeFavoriteMetadataByCategory(filter.categoryId)
+
+            filter.categoryId != null ->
+                noteDao.observeMetadataByCategory(filter.categoryId)
+
+            filter.favoritesOnly ->
+                noteDao.observeFavoriteMetadata()
+
+            else ->
+                noteDao.observeAllMetadata()
         }
+        return source.map { metadataList ->
+            metadataList.map { it.toDomain() }.sortedWithOrder(sortOrder)
+        }
+    }
+
+    override fun observeByCategory(
+        categoryId: UUID,
+        sortOrder: NoteSortOrder
+    ): Flow<List<NoteSummary>> =
+        observeSummaries(filter = NoteFilter(categoryId = categoryId), sortOrder = sortOrder)
+
+    override fun observeFavorites(sortOrder: NoteSortOrder): Flow<List<NoteSummary>> =
+        observeSummaries(filter = NoteFilter(favoritesOnly = true), sortOrder = sortOrder)
 
     override fun search(query: String): Flow<List<NoteSummary>> =
-        noteDao.observeSearch(query).map { metadataList ->
-            metadataList.map { it.toDomain() }
+        search(query = query, filter = NoteFilter(), sortOrder = NoteSortOrder())
+
+    override fun search(query: String, sortOrder: NoteSortOrder): Flow<List<NoteSummary>> =
+        search(query = query, filter = NoteFilter(), sortOrder = sortOrder)
+
+    override fun search(
+        query: String,
+        filter: NoteFilter,
+        sortOrder: NoteSortOrder
+    ): Flow<List<NoteSummary>> {
+        if (query.isEmpty()) {
+            return observeSummaries(filter = filter, sortOrder = sortOrder)
         }
+        return noteDao.observeSearch(query).map { metadataList ->
+            metadataList
+                .map { it.toDomain() }
+                .filter { it.matchesFilter(filter) }
+                .sortedWithOrder(sortOrder)
+        }
+    }
 
     override suspend fun createOrdinary(input: CreateNoteInput): AppResult<UUID> =
         executeSafely(categoryIdForFkCheck = input.categoryId) {
@@ -203,27 +250,16 @@ internal class RoomNoteRepository(
         categoryIdForFkCheck: UUID? = null,
         block: suspend () -> AppResult<T>
     ): AppResult<T> =
-        try {
-            block()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: IllegalArgumentException) {
-            AppResult.Failure(AppFailure.INVALID_INPUT)
-        } catch (_: SQLiteConstraintException) {
-            if (categoryIdForFkCheck != null && !safeCategoryExists(categoryIdForFkCheck)) {
-                AppResult.Failure(AppFailure.CATEGORY_NOT_FOUND)
-            } else {
-                AppResult.Failure(AppFailure.STORAGE_FAILURE)
-            }
-        } catch (_: SQLiteException) {
-            AppResult.Failure(AppFailure.STORAGE_FAILURE)
-        } catch (_: SQLException) {
-            AppResult.Failure(AppFailure.STORAGE_FAILURE)
-        } catch (_: IOException) {
-            AppResult.Failure(AppFailure.STORAGE_FAILURE)
-        } catch (_: Exception) {
-            AppResult.Failure(AppFailure.INTERNAL_ERROR)
-        }
+        executeRepositoryCall(
+            onConstraintViolation = {
+                if (categoryIdForFkCheck != null && !safeCategoryExists(categoryIdForFkCheck)) {
+                    AppFailure.CATEGORY_NOT_FOUND
+                } else {
+                    AppFailure.STORAGE_FAILURE
+                }
+            },
+            block = block
+        )
 
     private suspend fun safeCategoryExists(categoryId: UUID): Boolean =
         try {

@@ -67,6 +67,17 @@ interface NoteDao {
         """
         SELECT id, title, isProtected, isFavorite, categoryId, updatedAt, revision
           FROM notes
+         WHERE categoryId = :categoryId
+           AND isFavorite = 1
+         ORDER BY updatedAt DESC, id ASC
+        """
+    )
+    fun observeFavoriteMetadataByCategory(categoryId: UUID): Flow<List<NoteMetadata>>
+
+    @Query(
+        """
+        SELECT id, title, isProtected, isFavorite, categoryId, updatedAt, revision
+          FROM notes
          WHERE id = :id
         """
     )

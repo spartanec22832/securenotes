@@ -2,9 +2,12 @@ package com.sfedu.securenotes.app
 
 import android.content.Context
 import com.sfedu.securenotes.core.database.AppDatabase
+import com.sfedu.securenotes.data.repository.RoomCategoryRepository
 import com.sfedu.securenotes.data.repository.RoomNoteRepository
 import com.sfedu.securenotes.data.repository.RoomTransactionRunner
+import com.sfedu.securenotes.domain.repository.CategoryRepository
 import com.sfedu.securenotes.domain.repository.NoteRepository
+import com.sfedu.securenotes.domain.usecase.CategoryUseCases
 import com.sfedu.securenotes.domain.usecase.OrdinaryNoteUseCases
 
 /** Точка композиции зависимостей со временем жизни приложения. */
@@ -15,21 +18,39 @@ internal class AppContainer(context: Context) {
         AppDatabase.create(appContext)
     }
 
+    private val transactionRunner: RoomTransactionRunner by lazy {
+        RoomTransactionRunner(database)
+    }
+
     private val roomNoteRepository: RoomNoteRepository by lazy {
         RoomNoteRepository(
             noteDao = database.noteDao(),
             categoryDao = database.categoryDao(),
-            transactionRunner = RoomTransactionRunner(database)
+            transactionRunner = transactionRunner
+        )
+    }
+
+    private val roomCategoryRepository: RoomCategoryRepository by lazy {
+        RoomCategoryRepository(
+            categoryDao = database.categoryDao(),
+            transactionRunner = transactionRunner
         )
     }
 
     val noteRepository: NoteRepository
         get() = roomNoteRepository
 
+    val categoryRepository: CategoryRepository
+        get() = roomCategoryRepository
+
     val ordinaryNoteUseCases: OrdinaryNoteUseCases by lazy {
         OrdinaryNoteUseCases(
             noteRepository = roomNoteRepository,
             deleteOrdinaryNote = roomNoteRepository::deleteOrdinary
         )
+    }
+
+    val categoryUseCases: CategoryUseCases by lazy {
+        CategoryUseCases(categoryRepository = roomCategoryRepository)
     }
 }
