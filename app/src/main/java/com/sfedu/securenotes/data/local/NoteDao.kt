@@ -287,6 +287,9 @@ interface NoteDao {
     @Query("DELETE FROM notes WHERE id = :id")
     suspend fun deleteById(id: UUID): Int
 
+    @Query("DELETE FROM notes WHERE id = :id AND isProtected = 0")
+    suspend fun deleteOrdinaryById(id: UUID): Int
+
     @Query("SELECT id FROM attachments WHERE noteId = :noteId")
     suspend fun getAttachmentIdsForNote(noteId: UUID): List<UUID>
 
