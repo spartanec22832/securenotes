@@ -1,7 +1,11 @@
 package com.sfedu.securenotes.app
 
 import android.content.Context
+import android.os.SystemClock
+import com.sfedu.securenotes.core.auth.AccessGateImpl
+import com.sfedu.securenotes.core.auth.MonotonicClock
 import com.sfedu.securenotes.core.auth.PinVerifier
+import com.sfedu.securenotes.core.auth.SessionManager
 import com.sfedu.securenotes.core.auth.VaultProvisioningManager
 import com.sfedu.securenotes.core.auth.VaultStateRepository
 import com.sfedu.securenotes.core.auth.vaultStateDataStore
@@ -10,6 +14,7 @@ import com.sfedu.securenotes.crypto.api.KeyAdministration
 import com.sfedu.securenotes.data.repository.RoomCategoryRepository
 import com.sfedu.securenotes.data.repository.RoomNoteRepository
 import com.sfedu.securenotes.data.repository.RoomTransactionRunner
+import com.sfedu.securenotes.domain.auth.AccessGate
 import com.sfedu.securenotes.domain.repository.CategoryRepository
 import com.sfedu.securenotes.domain.repository.NoteRepository
 import com.sfedu.securenotes.domain.usecase.CategoryUseCases
@@ -70,6 +75,20 @@ internal class AppContainer(context: Context) {
 
     val vaultStateRepository: VaultStateRepository by lazy {
         VaultStateRepository(dataStore = appContext.vaultStateDataStore())
+    }
+
+    val sessionManager: SessionManager by lazy {
+        SessionManager(
+            pinVerifier = pinVerifier,
+            vaultStateRepository = vaultStateRepository,
+            monotonicClock = MonotonicClock { SystemClock.elapsedRealtime() }
+        )
+    }
+
+    val accessGate: AccessGate by lazy {
+        AccessGateImpl(
+            sessionManager = sessionManager
+        )
     }
 
     /**
