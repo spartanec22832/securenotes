@@ -1,6 +1,7 @@
 package com.sfedu.securenotes.data.local
 
 internal const val MAX_ATTACHMENT_SIZE_BYTES = 50_000_000L
+internal const val MAX_SQLITE_LIKE_PATTERN_BYTES = 40_000
 
 /**
  * Escapes `\`, `%`, and `_` in [query] in that exact order and wraps it with `%...%`
@@ -13,6 +14,30 @@ fun escapeLikePattern(query: String): String {
         .replace("_", "\\_")
     return "%$escaped%"
 }
+
+/**
+ * Returns `true` when [query] can be evaluated directly via SQLite `LIKE :pattern ESCAPE '\'`
+ * (pure ASCII within SQLite's `LIKE` pattern byte budget).
+ *
+ * Queries containing non-ASCII characters (such as Cyrillic) or exceeding the `LIKE` pattern
+ * byte budget fall back to Unicode case-insensitive literal matching over `title` and
+ * ordinary-only `plainContent`, avoiding SQLite's ASCII-only `LIKE` folding and
+ * `SQLITE_MAX_LIKE_PATTERN_LENGTH` errors.
+ */
+internal fun shouldUseSqliteLike(query: String): Boolean {
+    if (query.any { it.code > 0x7F }) {
+        return false
+    }
+    return escapeLikePattern(query).toByteArray(Charsets.UTF_8).size <= MAX_SQLITE_LIKE_PATTERN_BYTES
+}
+
+/**
+ * Evaluates literal case-insensitive substring matching for [NoteSearchCandidate],
+ * checking `title` for all notes and `ordinaryPlainContent` strictly when `isProtected == false`.
+ */
+internal fun NoteSearchCandidate.matchesQuery(query: String): Boolean =
+    title.contains(query, ignoreCase = true) ||
+        (!isProtected && ordinaryPlainContent?.contains(query, ignoreCase = true) == true)
 
 internal fun validateRevision(revision: Long) {
     require(revision >= 0L) { "Revision must be non-negative" }

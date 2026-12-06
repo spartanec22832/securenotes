@@ -26,6 +26,12 @@ interface NoteRepository {
         sortOrder: NoteSortOrder = NoteSortOrder()
     ): Flow<List<NoteSummary>>
 
+    /**
+     * Searches notes by [query] across all titles and ordinary (`isProtected = false`) plaintext bodies.
+     *
+     * Empty queries (`""`) return all notes; non-empty queries (including whitespace-only strings)
+     * are matched literally without trimming. Protected note bodies are never decrypted or searched.
+     */
     fun search(query: String): Flow<List<NoteSummary>>
     fun search(query: String, sortOrder: NoteSortOrder): Flow<List<NoteSummary>>
     fun search(

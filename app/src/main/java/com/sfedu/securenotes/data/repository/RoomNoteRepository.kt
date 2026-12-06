@@ -69,6 +69,10 @@ internal class RoomNoteRepository(
     override fun search(query: String, sortOrder: NoteSortOrder): Flow<List<NoteSummary>> =
         search(query = query, filter = NoteFilter(), sortOrder = sortOrder)
 
+    /**
+     * Searches notes literally by [query] (no trimming; `""` returns all matching notes) across
+     * all titles and ordinary-note plaintext bodies only, then applies [filter] and [sortOrder].
+     */
     override fun search(
         query: String,
         filter: NoteFilter,

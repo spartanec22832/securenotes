@@ -5,6 +5,7 @@ import com.sfedu.securenotes.data.local.CategoryEntity
 import com.sfedu.securenotes.data.local.NoteDao
 import com.sfedu.securenotes.data.local.NoteEntity
 import com.sfedu.securenotes.data.local.NoteMetadata
+import com.sfedu.securenotes.data.local.NoteSearchCandidate
 import com.sfedu.securenotes.data.local.OrdinaryNoteBody
 import com.sfedu.securenotes.domain.model.AppFailure
 import com.sfedu.securenotes.domain.model.AppResult
@@ -484,10 +485,7 @@ class RoomNoteRepositoryUnitTest {
         }
 
         override fun observeSearchByPattern(pattern: String): Flow<List<NoteMetadata>> {
-            val term = pattern.removePrefix("%").removeSuffix("%")
-                .replace("\\%", "%")
-                .replace("\\_", "_")
-                .replace("\\\\", "\\")
+            val term = unescapeLikePattern(pattern)
             return state.map { list ->
                 sortedMetadata(
                     list.filter { note ->
@@ -498,8 +496,45 @@ class RoomNoteRepositoryUnitTest {
             }
         }
 
+        private fun unescapeLikePattern(pattern: String): String {
+            val inner = pattern.removePrefix("%").removeSuffix("%")
+            val result = StringBuilder(inner.length)
+            var index = 0
+            while (index < inner.length) {
+                val ch = inner[index]
+                if (ch == '\\' && index + 1 < inner.length) {
+                    result.append(inner[index + 1])
+                    index += 2
+                } else {
+                    result.append(ch)
+                    index += 1
+                }
+            }
+            return result.toString()
+        }
+
         override suspend fun searchByPattern(pattern: String): List<NoteMetadata> =
             observeSearchByPattern(pattern).first()
+
+        override fun observeSearchCandidates(): Flow<List<NoteSearchCandidate>> =
+            state.map { list ->
+                list.sortedWith(compareByDescending<NoteEntity> { it.updatedAt }.thenBy { it.id.toString() })
+                    .map {
+                        NoteSearchCandidate(
+                            id = it.id,
+                            title = it.title,
+                            isProtected = it.isProtected,
+                            isFavorite = it.isFavorite,
+                            categoryId = it.categoryId,
+                            updatedAt = it.updatedAt,
+                            revision = it.revision,
+                            ordinaryPlainContent = if (it.isProtected) null else it.plainContent
+                        )
+                    }
+            }
+
+        override suspend fun getSearchCandidates(): List<NoteSearchCandidate> =
+            observeSearchCandidates().first()
 
         override suspend fun updateOrdinaryBodyRowCas(
             id: UUID,
