@@ -9,6 +9,7 @@ import com.sfedu.securenotes.domain.repository.CategoryRepository
 import com.sfedu.securenotes.domain.repository.NoteRepository
 import com.sfedu.securenotes.domain.usecase.CategoryUseCases
 import com.sfedu.securenotes.domain.usecase.OrdinaryNoteUseCases
+import com.sfedu.securenotes.domain.usecase.SearchNotesUseCase
 
 /** Точка композиции зависимостей со временем жизни приложения. */
 internal class AppContainer(context: Context) {
@@ -52,5 +53,9 @@ internal class AppContainer(context: Context) {
 
     val categoryUseCases: CategoryUseCases by lazy {
         CategoryUseCases(categoryRepository = roomCategoryRepository)
+    }
+
+    val searchNotesUseCase: SearchNotesUseCase by lazy {
+        SearchNotesUseCase(noteRepository = roomNoteRepository)
     }
 }

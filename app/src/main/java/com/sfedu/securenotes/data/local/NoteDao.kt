@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import java.util.UUID
 
 /**
@@ -119,24 +120,62 @@ interface NoteDao {
     )
     suspend fun searchByPattern(pattern: String): List<NoteMetadata>
 
+    @Query(
+        """
+        SELECT id, title, isProtected, isFavorite, categoryId, updatedAt, revision,
+               CASE WHEN isProtected = 0 THEN plainContent ELSE NULL END AS ordinaryPlainContent
+          FROM notes
+         ORDER BY updatedAt DESC, id ASC
+        """
+    )
+    fun observeSearchCandidates(): Flow<List<NoteSearchCandidate>>
+
+    @Query(
+        """
+        SELECT id, title, isProtected, isFavorite, categoryId, updatedAt, revision,
+               CASE WHEN isProtected = 0 THEN plainContent ELSE NULL END AS ordinaryPlainContent
+          FROM notes
+         ORDER BY updatedAt DESC, id ASC
+        """
+    )
+    suspend fun getSearchCandidates(): List<NoteSearchCandidate>
+
     /**
      * Observes notes matching [query] across all titles and ordinary-note plaintext bodies only.
+     *
+     * Literal search semantics:
+     * - An empty [query] (`""`) returns all notes ordered by `updatedAt DESC, id ASC`.
+     * - Non-empty queries (including whitespace-only strings such as `"   "`) are NOT trimmed
+     *   and match literally so spaces in titles or ordinary note text are preserved.
+     * - Pure-ASCII queries within SQLite's `LIKE` pattern byte budget execute directly via
+     *   `LIKE :pattern ESCAPE '\'` with `\`, `%`, `_` escaped in that exact order.
+     * - Queries containing non-ASCII characters (e.g., Cyrillic) or exceeding SQLite's `LIKE`
+     *   pattern budget evaluate Unicode case-insensitive literal matching over `title` and
+     *   ordinary-only `plainContent`, never reading `encryptedContent`.
      */
     fun observeSearch(query: String): Flow<List<NoteMetadata>> =
-        if (query.isEmpty()) {
-            observeAllMetadata()
-        } else {
-            observeSearchByPattern(escapeLikePattern(query))
+        when {
+            query.isEmpty() -> observeAllMetadata()
+            shouldUseSqliteLike(query) -> observeSearchByPattern(escapeLikePattern(query))
+            else -> observeSearchCandidates().map { candidates ->
+                candidates
+                    .filter { it.matchesQuery(query) }
+                    .map { it.toMetadata() }
+            }
         }
 
     /**
      * Searches notes matching [query] across all titles and ordinary-note plaintext bodies only.
+     *
+     * Uses the same literal, non-trimmed, protected-body-isolated semantics as [observeSearch].
      */
     suspend fun search(query: String): List<NoteMetadata> =
-        if (query.isEmpty()) {
-            getAllMetadata()
-        } else {
-            searchByPattern(escapeLikePattern(query))
+        when {
+            query.isEmpty() -> getAllMetadata()
+            shouldUseSqliteLike(query) -> searchByPattern(escapeLikePattern(query))
+            else -> getSearchCandidates()
+                .filter { it.matchesQuery(query) }
+                .map { it.toMetadata() }
         }
 
     @Query(
