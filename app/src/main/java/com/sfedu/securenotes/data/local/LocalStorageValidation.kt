@@ -1,0 +1,64 @@
+package com.sfedu.securenotes.data.local
+
+internal const val MAX_ATTACHMENT_SIZE_BYTES = 50_000_000L
+
+/**
+ * Escapes `\`, `%`, and `_` in [query] in that exact order and wraps it with `%...%`
+ * for parameterized `LIKE :pattern ESCAPE '\'` queries.
+ */
+fun escapeLikePattern(query: String): String {
+    val escaped = query
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    return "%$escaped%"
+}
+
+internal fun validateRevision(revision: Long) {
+    require(revision >= 0L) { "Revision must be non-negative" }
+}
+
+internal fun validateNoteContentInvariant(
+    isProtected: Boolean,
+    plainContent: String?,
+    encryptedContent: ByteArray?
+) {
+    if (isProtected) {
+        require(plainContent == null && encryptedContent != null) {
+            "Protected note must have null plainContent and non-null encryptedContent"
+        }
+    } else {
+        require(plainContent != null && encryptedContent == null) {
+            "Ordinary note must have non-null plainContent and null encryptedContent"
+        }
+    }
+}
+
+internal fun validateNoteForInsert(note: NoteEntity) {
+    validateRevision(note.revision)
+    validateNoteContentInvariant(
+        isProtected = note.isProtected,
+        plainContent = note.plainContent,
+        encryptedContent = note.encryptedContent
+    )
+}
+
+internal fun normalizeCategoryName(name: String): String {
+    val trimmed = name.trim()
+    require(trimmed.isNotEmpty()) { "Category name must not be blank" }
+    return trimmed
+}
+
+internal fun validateAttachment(attachment: AttachmentEntity) {
+    validateAttachmentFields(
+        storageName = attachment.storageName,
+        sizeBytes = attachment.sizeBytes
+    )
+}
+
+internal fun validateAttachmentFields(storageName: String, sizeBytes: Long) {
+    require(sizeBytes in 0L..MAX_ATTACHMENT_SIZE_BYTES) {
+        "Attachment sizeBytes must be in 0..$MAX_ATTACHMENT_SIZE_BYTES"
+    }
+    require(storageName.isNotBlank()) { "Attachment storageName must not be blank" }
+}
