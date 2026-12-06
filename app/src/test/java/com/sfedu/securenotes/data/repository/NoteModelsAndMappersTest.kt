@@ -1,11 +1,16 @@
 package com.sfedu.securenotes.data.repository
 
+import com.sfedu.securenotes.data.local.CategoryEntity
 import com.sfedu.securenotes.data.local.NoteEntity
 import com.sfedu.securenotes.data.local.NoteMetadata
 import com.sfedu.securenotes.data.local.OrdinaryNoteBody
+import com.sfedu.securenotes.domain.model.CategorySummary
 import com.sfedu.securenotes.domain.model.CreateNoteInput
 import com.sfedu.securenotes.domain.model.NoteBodySnapshot
+import com.sfedu.securenotes.domain.model.NoteSortField
+import com.sfedu.securenotes.domain.model.NoteSortOrder
 import com.sfedu.securenotes.domain.model.NoteSummary
+import com.sfedu.securenotes.domain.model.SortDirection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -150,5 +155,23 @@ class NoteModelsAndMappersTest {
             revision = 0L
         )
         assertNull(brokenOrdinaryWithCipher.toOrdinaryBodySnapshotOrNull())
+    }
+
+    @Test
+    fun categoryMapperConvertsEntityToCategorySummary() {
+        val categoryId = UUID.randomUUID()
+        val entity = CategoryEntity(
+            id = categoryId,
+            name = "Personal",
+            createdAt = 123_456L
+        )
+        assertEquals(CategorySummary(id = categoryId, name = "Personal"), entity.toDomain())
+    }
+
+    @Test
+    fun noteSortOrderDefaultsToUpdatedAtDescending() {
+        val defaultOrder = NoteSortOrder()
+        assertEquals(NoteSortField.UPDATED_AT, defaultOrder.field)
+        assertEquals(SortDirection.DESCENDING, defaultOrder.direction)
     }
 }

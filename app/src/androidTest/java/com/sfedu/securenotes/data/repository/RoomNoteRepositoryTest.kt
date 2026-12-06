@@ -9,6 +9,10 @@ import com.sfedu.securenotes.data.local.NoteEntity
 import com.sfedu.securenotes.domain.model.AppFailure
 import com.sfedu.securenotes.domain.model.AppResult
 import com.sfedu.securenotes.domain.model.CreateNoteInput
+import com.sfedu.securenotes.domain.model.NoteFilter
+import com.sfedu.securenotes.domain.model.NoteSortField
+import com.sfedu.securenotes.domain.model.NoteSortOrder
+import com.sfedu.securenotes.domain.model.SortDirection
 import com.sfedu.securenotes.domain.usecase.OrdinaryNoteUseCases
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -275,6 +279,121 @@ class RoomNoteRepositoryTest {
         } finally {
             deleteDatabaseFiles(dbFile)
         }
+    }
+
+    @Test
+    fun filteringByCategoryFavoritesAndSortingBothDirectionsWorkInRoom() = runBlocking {
+        val catWork = UUID.randomUUID()
+        val catPersonal = UUID.randomUUID()
+        db.categoryDao().insert(CategoryEntity(catWork, "Work", 10L))
+        db.categoryDao().insert(CategoryEntity(catPersonal, "Personal", 20L))
+
+        val idLow = UUID.fromString("00000000-0000-0000-0000-000000000001")
+        val idMid = UUID.fromString("55555555-5555-5555-5555-555555555555")
+        val idHigh = UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
+
+        db.noteDao().insert(
+            NoteEntity(
+                id = idLow,
+                title = "Alpha",
+                plainContent = "project alpha",
+                encryptedContent = null,
+                isProtected = false,
+                categoryId = catWork,
+                isFavorite = false,
+                createdAt = 100L,
+                updatedAt = 200L,
+                revision = 0L
+            )
+        )
+        db.noteDao().insert(
+            NoteEntity(
+                id = idHigh,
+                title = "charlie",
+                plainContent = null,
+                encryptedContent = byteArrayOf(1, 2, 3),
+                isProtected = true,
+                categoryId = catWork,
+                isFavorite = true,
+                createdAt = 100L,
+                updatedAt = 200L,
+                revision = 0L
+            )
+        )
+        db.noteDao().insert(
+            NoteEntity(
+                id = idMid,
+                title = "bravo",
+                plainContent = "project bravo",
+                encryptedContent = null,
+                isProtected = false,
+                categoryId = catPersonal,
+                isFavorite = true,
+                createdAt = 100L,
+                updatedAt = 300L,
+                revision = 0L
+            )
+        )
+
+        // Filter by category and favorites
+        assertEquals(listOf(idLow, idHigh), useCases.observeByCategory(catWork).first().map { it.id })
+        assertEquals(listOf(idMid, idHigh), useCases.observeFavorites().first().map { it.id })
+        assertEquals(
+            listOf(idHigh),
+            useCases.observeSummaries(NoteFilter(categoryId = catWork, favoritesOnly = true))
+                .first().map { it.id }
+        )
+
+        // Sort UPDATED_AT DESC / ASC
+        assertEquals(
+            listOf(idMid, idLow, idHigh),
+            useCases.observeSummaries(NoteSortOrder(NoteSortField.UPDATED_AT, SortDirection.DESCENDING))
+                .first().map { it.id }
+        )
+        assertEquals(
+            listOf(idLow, idHigh, idMid),
+            useCases.observeSummaries(NoteSortOrder(NoteSortField.UPDATED_AT, SortDirection.ASCENDING))
+                .first().map { it.id }
+        )
+
+        // Sort TITLE ASC / DESC (case-insensitive)
+        assertEquals(
+            listOf(idLow, idMid, idHigh),
+            useCases.observeSummaries(NoteSortOrder(NoteSortField.TITLE, SortDirection.ASCENDING))
+                .first().map { it.id }
+        )
+        assertEquals(
+            listOf(idHigh, idMid, idLow),
+            useCases.observeSummaries(NoteSortOrder(NoteSortField.TITLE, SortDirection.DESCENDING))
+                .first().map { it.id }
+        )
+
+        // Sort FAVORITE DESC / ASC
+        assertEquals(
+            listOf(idMid, idHigh, idLow),
+            useCases.observeSummaries(NoteSortOrder(NoteSortField.FAVORITE, SortDirection.DESCENDING))
+                .first().map { it.id }
+        )
+        assertEquals(
+            listOf(idLow, idMid, idHigh),
+            useCases.observeSummaries(NoteSortOrder(NoteSortField.FAVORITE, SortDirection.ASCENDING))
+                .first().map { it.id }
+        )
+
+        // Search combined with category filter and title descending sort
+        assertEquals(
+            listOf(idMid, idLow),
+            useCases.search("project", NoteSortOrder(NoteSortField.TITLE, SortDirection.DESCENDING))
+                .first().map { it.id }
+        )
+        assertEquals(
+            listOf(idLow),
+            useCases.search(
+                query = "project",
+                filter = NoteFilter(categoryId = catWork),
+                sortOrder = NoteSortOrder(NoteSortField.TITLE, SortDirection.ASCENDING)
+            ).first().map { it.id }
+        )
     }
 
     private fun createRepository(database: AppDatabase): RoomNoteRepository =

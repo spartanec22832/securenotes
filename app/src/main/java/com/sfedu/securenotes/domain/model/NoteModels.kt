@@ -29,3 +29,29 @@ data class NoteBodySnapshot(
     override fun toString(): String =
         "NoteBodySnapshot(noteId=$noteId, markdown=<redacted>, revision=$revision)"
 }
+
+data class CategorySummary(
+    val id: UUID,
+    val name: String
+)
+
+enum class NoteSortField {
+    UPDATED_AT,
+    TITLE,
+    FAVORITE
+}
+
+enum class SortDirection {
+    ASCENDING,
+    DESCENDING
+}
+
+data class NoteSortOrder(
+    val field: NoteSortField = NoteSortField.UPDATED_AT,
+    val direction: SortDirection = SortDirection.DESCENDING
+)
+
+data class NoteFilter(
+    val categoryId: UUID? = null,
+    val favoritesOnly: Boolean = false
+)

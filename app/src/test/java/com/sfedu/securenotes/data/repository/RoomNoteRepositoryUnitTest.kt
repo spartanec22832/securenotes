@@ -10,6 +10,10 @@ import com.sfedu.securenotes.domain.model.AppFailure
 import com.sfedu.securenotes.domain.model.AppResult
 import com.sfedu.securenotes.domain.model.CreateNoteInput
 import com.sfedu.securenotes.domain.model.NoteBodySnapshot
+import com.sfedu.securenotes.domain.model.NoteFilter
+import com.sfedu.securenotes.domain.model.NoteSortField
+import com.sfedu.securenotes.domain.model.NoteSortOrder
+import com.sfedu.securenotes.domain.model.SortDirection
 import com.sfedu.securenotes.domain.usecase.OrdinaryNoteUseCases
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -236,6 +240,142 @@ class RoomNoteRepositoryUnitTest {
         assertTrue(caughtCancellation)
     }
 
+    @Test
+    fun filteringByCategoryFavoritesAndSearchWorksCorrectly() = runBlocking {
+        val catWork = UUID.randomUUID()
+        val catHome = UUID.randomUUID()
+        categoryDao.insert(CategoryEntity(catWork, "Work", 100L))
+        categoryDao.insert(CategoryEntity(catHome, "Home", 101L))
+
+        val n1 = (repository.createOrdinary(
+            CreateNoteInput("Work Alpha", "task one", categoryId = catWork, isFavorite = true)
+        ) as AppResult.Success).value
+        val n2 = (repository.createOrdinary(
+            CreateNoteInput("Work Beta", "task two", categoryId = catWork, isFavorite = false)
+        ) as AppResult.Success).value
+        val n3 = (repository.createOrdinary(
+            CreateNoteInput("Home Gamma", "task three", categoryId = catHome, isFavorite = true)
+        ) as AppResult.Success).value
+        val n4 = (repository.createOrdinary(
+            CreateNoteInput("Uncategorized", "other body", categoryId = null, isFavorite = false)
+        ) as AppResult.Success).value
+
+        assertEquals(listOf(n2, n1), useCases.observeByCategory(catWork).first().map { it.id })
+        assertEquals(listOf(n3, n1), useCases.observeFavorites().first().map { it.id })
+        assertEquals(
+            listOf(n1),
+            useCases.observeSummaries(NoteFilter(categoryId = catWork, favoritesOnly = true)).first().map { it.id }
+        )
+        assertEquals(
+            listOf(n4, n3, n2, n1),
+            useCases.observeSummaries(NoteFilter()).first().map { it.id }
+        )
+        assertEquals(
+            listOf(n3, n1),
+            useCases.search(
+                query = "task",
+                filter = NoteFilter(favoritesOnly = true),
+                sortOrder = NoteSortOrder(NoteSortField.TITLE, SortDirection.ASCENDING)
+            ).first().map { it.id }
+        )
+        assertEquals(
+            listOf(n1),
+            useCases.search(
+                query = "",
+                filter = NoteFilter(categoryId = catWork, favoritesOnly = true)
+            ).first().map { it.id }
+        )
+    }
+
+    @Test
+    fun sortingSupportsUpdatedAtTitleAndFavoriteInBothDirections() = runBlocking {
+        val idLow = UUID.fromString("00000000-0000-0000-0000-000000000001")
+        val idMid = UUID.fromString("55555555-5555-5555-5555-555555555555")
+        val idHigh = UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff")
+
+        noteDao.insert(
+            NoteEntity(
+                id = idHigh,
+                title = "charlie",
+                plainContent = "c",
+                encryptedContent = null,
+                isProtected = false,
+                categoryId = null,
+                isFavorite = true,
+                createdAt = 100L,
+                updatedAt = 200L,
+                revision = 0L
+            )
+        )
+        noteDao.insert(
+            NoteEntity(
+                id = idLow,
+                title = "Alpha",
+                plainContent = "a",
+                encryptedContent = null,
+                isProtected = false,
+                categoryId = null,
+                isFavorite = false,
+                createdAt = 100L,
+                updatedAt = 200L,
+                revision = 0L
+            )
+        )
+        noteDao.insert(
+            NoteEntity(
+                id = idMid,
+                title = "bravo",
+                plainContent = "b",
+                encryptedContent = null,
+                isProtected = false,
+                categoryId = null,
+                isFavorite = true,
+                createdAt = 100L,
+                updatedAt = 300L,
+                revision = 0L
+            )
+        )
+
+        // Default & UPDATED_AT DESC -> updatedAt DESC, id ASC
+        assertEquals(
+            listOf(idMid, idLow, idHigh),
+            repository.observeSummaries(NoteSortOrder(NoteSortField.UPDATED_AT, SortDirection.DESCENDING))
+                .first().map { it.id }
+        )
+        // UPDATED_AT ASC -> updatedAt ASC, id ASC
+        assertEquals(
+            listOf(idLow, idHigh, idMid),
+            repository.observeSummaries(NoteSortOrder(NoteSortField.UPDATED_AT, SortDirection.ASCENDING))
+                .first().map { it.id }
+        )
+
+        // TITLE ASC (case-insensitive)
+        assertEquals(
+            listOf(idLow, idMid, idHigh),
+            repository.observeSummaries(NoteSortOrder(NoteSortField.TITLE, SortDirection.ASCENDING))
+                .first().map { it.id }
+        )
+        // TITLE DESC (case-insensitive)
+        assertEquals(
+            listOf(idHigh, idMid, idLow),
+            repository.observeSummaries(NoteSortOrder(NoteSortField.TITLE, SortDirection.DESCENDING))
+                .first().map { it.id }
+        )
+
+        // FAVORITE DESC (favorites first, tie-breaker updatedAt DESC, id ASC)
+        assertEquals(
+            listOf(idMid, idHigh, idLow),
+            repository.observeSummaries(NoteSortOrder(NoteSortField.FAVORITE, SortDirection.DESCENDING))
+                .first().map { it.id }
+        )
+        // FAVORITE ASC (non-favorites first, tie-breaker updatedAt DESC, id ASC)
+        assertEquals(
+            listOf(idLow, idMid, idHigh),
+            repository.observeSummaries(NoteSortOrder(NoteSortField.FAVORITE, SortDirection.ASCENDING))
+                .first().map { it.id }
+        )
+    }
+
     private class FakeCategoryDao : CategoryDao {
         private val categories = linkedMapOf<UUID, CategoryEntity>()
         private val state = MutableStateFlow<List<CategoryEntity>>(emptyList())
@@ -315,6 +455,9 @@ class RoomNoteRepositoryUnitTest {
 
         override fun observeFavoriteMetadata(): Flow<List<NoteMetadata>> =
             state.map { list -> sortedMetadata(list.filter { it.isFavorite }) }
+
+        override fun observeFavoriteMetadataByCategory(categoryId: UUID): Flow<List<NoteMetadata>> =
+            state.map { list -> sortedMetadata(list.filter { it.categoryId == categoryId && it.isFavorite }) }
 
         override suspend fun getMetadataById(id: UUID): NoteMetadata? {
             checkError()
