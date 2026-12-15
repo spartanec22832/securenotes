@@ -288,6 +288,16 @@ internal class SessionManager(
         }
     }
 
+    fun revokeEditLeaseForNote(noteId: UUID) {
+        synchronized(stateLock) {
+            val current = activeEditLease ?: return
+            if (current.noteId == noteId) {
+                current.revoked = true
+                activeEditLease = null
+            }
+        }
+    }
+
     /**
      * Revokes the active [ProtectedEditLease] when navigating away from its note or closing the editor.
      */
@@ -374,6 +384,17 @@ internal class SessionManager(
         }
 
     /**
+     * Non-consuming pre-check verifying that `LOCKING` is active and [permit] is still valid
+     * for [snapshot] before running expensive encryption work prior to the Room commit checkpoint.
+     */
+    fun canAdmitBackgroundSave(
+        snapshot: PendingBodySave,
+        permit: BackgroundSavePermit
+    ): Boolean = synchronized(stateLock) {
+        isBackgroundPermitAdmissibleLocked(snapshot, permit)
+    }
+
+    /**
      * Synchronized commit checkpoint for [BackgroundBodySaver]: verifies `LOCKING`, [permit],
      * exact [snapshot] match, original [sessionEpoch], single-use consumption, and the 1_500 ms
      * deadline. Consumes the permit and releases the in-memory snapshot reference on admission.
@@ -382,6 +403,19 @@ internal class SessionManager(
         snapshot: PendingBodySave,
         permit: BackgroundSavePermit
     ): Boolean = synchronized(stateLock) {
+        if (!isBackgroundPermitAdmissibleLocked(snapshot, permit)) {
+            return false
+        }
+        val entry = activeBackgroundPermit ?: return false
+        entry.consumed = true
+        entry.clearSnapshot()
+        true
+    }
+
+    private fun isBackgroundPermitAdmissibleLocked(
+        snapshot: PendingBodySave,
+        permit: BackgroundSavePermit
+    ): Boolean {
         if (status != SessionState.LOCKING) {
             return false
         }
@@ -397,12 +431,7 @@ internal class SessionManager(
         if (entry.sessionEpoch != sessionEpoch || snapshot.sessionEpoch != sessionEpoch) {
             return false
         }
-        if (!entry.matchesSnapshot(snapshot)) {
-            return false
-        }
-        entry.consumed = true
-        entry.clearSnapshot()
-        true
+        return entry.matchesSnapshot(snapshot)
     }
 
     /**
