@@ -10,6 +10,8 @@ import com.sfedu.securenotes.core.auth.VaultProvisioningManager
 import com.sfedu.securenotes.core.auth.VaultStateRepository
 import com.sfedu.securenotes.core.auth.vaultStateDataStore
 import com.sfedu.securenotes.core.database.AppDatabase
+import com.sfedu.securenotes.core.files.ContentResolverInputSource
+import com.sfedu.securenotes.core.files.PickedInputStreamReader
 import com.sfedu.securenotes.core.session.BackgroundBodySaver
 import com.sfedu.securenotes.core.session.BackgroundBodySaverImpl
 import com.sfedu.securenotes.crypto.api.AttachmentCryptoService
@@ -114,6 +116,17 @@ internal class AppContainer(context: Context) {
 
     val attachmentCryptoService: AttachmentCryptoService
         get() = cryptoComponents.attachments
+
+    val pickedInputStreamReader: PickedInputStreamReader by lazy {
+        PickedInputStreamReader()
+    }
+
+    val contentResolverInputSource: ContentResolverInputSource by lazy {
+        ContentResolverInputSource(
+            contentResolver = appContext.contentResolver,
+            streamReader = pickedInputStreamReader
+        )
+    }
 
     private val noteMutationLock: KeyedMutex<UUID> by lazy {
         KeyedMutex()
