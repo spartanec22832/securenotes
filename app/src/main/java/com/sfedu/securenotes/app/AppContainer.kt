@@ -10,7 +10,16 @@ import com.sfedu.securenotes.core.auth.VaultProvisioningManager
 import com.sfedu.securenotes.core.auth.VaultStateRepository
 import com.sfedu.securenotes.core.auth.vaultStateDataStore
 import com.sfedu.securenotes.core.database.AppDatabase
+import com.sfedu.securenotes.core.session.BackgroundBodySaver
+import com.sfedu.securenotes.core.session.BackgroundBodySaverImpl
+import com.sfedu.securenotes.crypto.api.AttachmentCryptoService
+import com.sfedu.securenotes.crypto.api.CryptoComponents
+import com.sfedu.securenotes.crypto.api.CryptoFactory
 import com.sfedu.securenotes.crypto.api.KeyAdministration
+import com.sfedu.securenotes.crypto.api.NoteCryptoService
+import com.sfedu.securenotes.data.repository.KeyedMutex
+import com.sfedu.securenotes.data.repository.NoteBodyCommitter
+import com.sfedu.securenotes.data.repository.ProtectedNoteUseCasesImpl
 import com.sfedu.securenotes.data.repository.RoomCategoryRepository
 import com.sfedu.securenotes.data.repository.RoomNoteRepository
 import com.sfedu.securenotes.data.repository.RoomTransactionRunner
@@ -19,7 +28,9 @@ import com.sfedu.securenotes.domain.repository.CategoryRepository
 import com.sfedu.securenotes.domain.repository.NoteRepository
 import com.sfedu.securenotes.domain.usecase.CategoryUseCases
 import com.sfedu.securenotes.domain.usecase.OrdinaryNoteUseCases
+import com.sfedu.securenotes.domain.usecase.ProtectedNoteUseCases
 import com.sfedu.securenotes.domain.usecase.SearchNotesUseCase
+import java.util.UUID
 
 /** Точка композиции зависимостей со временем жизни приложения. */
 internal class AppContainer(context: Context) {
@@ -91,9 +102,58 @@ internal class AppContainer(context: Context) {
         )
     }
 
+    val cryptoComponents: CryptoComponents by lazy {
+        CryptoFactory.create(appContext)
+    }
+
+    val keyAdministration: KeyAdministration
+        get() = cryptoComponents.keys
+
+    val noteCryptoService: NoteCryptoService
+        get() = cryptoComponents.notes
+
+    val attachmentCryptoService: AttachmentCryptoService
+        get() = cryptoComponents.attachments
+
+    private val noteMutationLock: KeyedMutex<UUID> by lazy {
+        KeyedMutex()
+    }
+
+    private val noteBodyCommitter: NoteBodyCommitter by lazy {
+        NoteBodyCommitter(
+            noteDao = database.noteDao(),
+            noteCryptoService = noteCryptoService,
+            transactionRunner = transactionRunner,
+            keyedMutex = noteMutationLock
+        )
+    }
+
+    val protectedNoteUseCases: ProtectedNoteUseCases by lazy {
+        ProtectedNoteUseCasesImpl(
+            noteDao = database.noteDao(),
+            categoryDao = database.categoryDao(),
+            noteCryptoService = noteCryptoService,
+            sessionManager = sessionManager,
+            transactionRunner = transactionRunner,
+            bodyCommitter = noteBodyCommitter,
+            keyedMutex = noteMutationLock
+        )
+    }
+
+    val backgroundBodySaver: BackgroundBodySaver by lazy {
+        BackgroundBodySaverImpl(
+            sessionManager = sessionManager,
+            bodyCommitter = noteBodyCommitter
+        )
+    }
+
+    val vaultProvisioningManager: VaultProvisioningManager by lazy {
+        createVaultProvisioningManager(keyAdministration)
+    }
+
     /**
      * Создаёт [VaultProvisioningManager] поверх переданной реализации [KeyAdministration]
-     * (в продакшене передаётся `CryptoFactory.create(appContext).keys` после SN-34).
+     * (по умолчанию в продакшене используется [keyAdministration] из `CryptoFactory.create(appContext)`).
      */
     fun createVaultProvisioningManager(
         keyAdministration: KeyAdministration
