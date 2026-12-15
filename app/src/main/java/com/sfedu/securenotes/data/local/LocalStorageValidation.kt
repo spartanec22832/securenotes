@@ -1,6 +1,8 @@
 package com.sfedu.securenotes.data.local
 
-internal const val MAX_ATTACHMENT_SIZE_BYTES = 50_000_000L
+import com.sfedu.securenotes.core.files.MAX_ATTACHMENT_SIZE_BYTES
+import com.sfedu.securenotes.core.files.isValidAttachmentSize
+
 internal const val MAX_SQLITE_LIKE_PATTERN_BYTES = 40_000
 
 /**
@@ -82,7 +84,7 @@ internal fun validateAttachment(attachment: AttachmentEntity) {
 }
 
 internal fun validateAttachmentFields(storageName: String, sizeBytes: Long) {
-    require(sizeBytes in 0L..MAX_ATTACHMENT_SIZE_BYTES) {
+    require(isValidAttachmentSize(sizeBytes)) {
         "Attachment sizeBytes must be in 0..$MAX_ATTACHMENT_SIZE_BYTES"
     }
     require(storageName.isNotBlank()) { "Attachment storageName must not be blank" }
