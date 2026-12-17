@@ -184,6 +184,7 @@ internal class AppContainer(context: Context) {
             sessionManager = sessionManager,
             transactionRunner = transactionRunner,
             bodyCommitter = noteBodyCommitter,
+            fileTransitionCoordinator = fileTransitionCoordinator,
             keyedMutex = noteMutationLock
         )
     }
