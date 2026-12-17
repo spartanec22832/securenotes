@@ -21,6 +21,7 @@ import com.sfedu.securenotes.core.files.MAX_ATTACHMENT_SIZE_BYTES
 import com.sfedu.securenotes.core.files.PickedInputStreamReader
 import com.sfedu.securenotes.core.files.PrivateAttachmentStorage
 import com.sfedu.securenotes.core.files.TestAttachmentContentProvider
+import com.sfedu.securenotes.crypto.api.CryptoFactory
 import com.sfedu.securenotes.data.local.NoteEntity
 import com.sfedu.securenotes.domain.auth.ProtectedAccessResult
 import com.sfedu.securenotes.domain.auth.ProtectedAction
@@ -78,6 +79,7 @@ class AttachmentStorageAndRepositoryTest {
             inputSource = inputSource,
             storage = storage,
             keyedMutex = KeyedMutex(),
+            attachmentCryptoService = CryptoFactory.create(context).attachments,
             clock = { ++currentTime }
         )
     }

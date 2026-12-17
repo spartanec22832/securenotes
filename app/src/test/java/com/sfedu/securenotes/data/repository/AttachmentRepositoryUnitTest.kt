@@ -15,6 +15,11 @@ import com.sfedu.securenotes.core.files.AttachmentStreamSource
 import com.sfedu.securenotes.core.files.MAX_ATTACHMENT_SIZE_BYTES
 import com.sfedu.securenotes.core.files.PickedInputStreamReader
 import com.sfedu.securenotes.core.files.PrivateAttachmentStorage
+import com.sfedu.securenotes.crypto.api.AttachmentCryptoContext
+import com.sfedu.securenotes.crypto.api.AttachmentCryptoService
+import com.sfedu.securenotes.crypto.api.CryptoError
+import com.sfedu.securenotes.crypto.api.CryptoResult
+import com.sfedu.securenotes.crypto.api.FileCryptoReceipt
 import com.sfedu.securenotes.data.local.AttachmentDao
 import com.sfedu.securenotes.data.local.AttachmentEntity
 import com.sfedu.securenotes.data.local.AttachmentProtectionUpdate
@@ -94,6 +99,19 @@ class AttachmentRepositoryUnitTest {
             inputSource = inputSource,
             storage = storage,
             keyedMutex = KeyedMutex(),
+            attachmentCryptoService = object : AttachmentCryptoService {
+                override fun encrypt(
+                    input: InputStream,
+                    encryptedStaging: File,
+                    context: AttachmentCryptoContext
+                ): CryptoResult<FileCryptoReceipt> = CryptoResult.Err(CryptoError.INTERNAL_ERROR)
+
+                override fun decryptForUnprotect(
+                    encryptedFile: File,
+                    plaintextStaging: File,
+                    context: AttachmentCryptoContext
+                ): CryptoResult<FileCryptoReceipt> = CryptoResult.Err(CryptoError.INTERNAL_ERROR)
+            },
             clock = { ++currentTime }
         )
     }
@@ -480,6 +498,15 @@ class AttachmentRepositoryUnitTest {
             hooks[uri.toString()]?.invoke()
             val factory = streams[uri.toString()] ?: return AppResult.Failure(AppFailure.INVALID_INPUT)
             return streamReader.copyTo(factory(), output, maxBytes)
+        }
+
+        override suspend fun <T> withOpenInputStream(
+            uri: Uri,
+            block: suspend (InputStream) -> AppResult<T>
+        ): AppResult<T> {
+            hooks[uri.toString()]?.invoke()
+            val factory = streams[uri.toString()] ?: return AppResult.Failure(AppFailure.INVALID_INPUT)
+            return factory().use { stream -> block(stream) }
         }
     }
 

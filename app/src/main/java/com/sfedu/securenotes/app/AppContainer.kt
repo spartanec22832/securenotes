@@ -10,7 +10,9 @@ import com.sfedu.securenotes.core.auth.VaultProvisioningManager
 import com.sfedu.securenotes.core.auth.VaultStateRepository
 import com.sfedu.securenotes.core.auth.vaultStateDataStore
 import com.sfedu.securenotes.core.database.AppDatabase
+import com.sfedu.securenotes.core.files.AttachmentFileTransitionCoordinator
 import com.sfedu.securenotes.core.files.ContentResolverInputSource
+import com.sfedu.securenotes.core.files.FileTransitionCoordinator
 import com.sfedu.securenotes.core.files.PickedInputStreamReader
 import com.sfedu.securenotes.core.files.PrivateAttachmentStorage
 import com.sfedu.securenotes.core.session.BackgroundBodySaver
@@ -147,12 +149,23 @@ internal class AppContainer(context: Context) {
             transactionRunner = transactionRunner,
             inputSource = contentResolverInputSource,
             storage = privateAttachmentStorage,
-            keyedMutex = noteMutationLock
+            keyedMutex = noteMutationLock,
+            attachmentCryptoService = attachmentCryptoService
         )
     }
 
     val attachmentRepository: AttachmentRepository
         get() = roomAttachmentRepository
+
+    val fileTransitionCoordinator: FileTransitionCoordinator by lazy {
+        AttachmentFileTransitionCoordinator(
+            noteDao = database.noteDao(),
+            attachmentDao = database.attachmentDao(),
+            storage = privateAttachmentStorage,
+            attachmentCryptoService = attachmentCryptoService,
+            keyedMutex = noteMutationLock
+        )
+    }
 
     private val noteBodyCommitter: NoteBodyCommitter by lazy {
         NoteBodyCommitter(
