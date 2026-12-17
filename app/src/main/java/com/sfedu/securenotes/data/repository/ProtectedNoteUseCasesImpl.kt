@@ -1,9 +1,12 @@
 package com.sfedu.securenotes.data.repository
 
 import com.sfedu.securenotes.core.auth.SessionManager
+import com.sfedu.securenotes.core.files.FileTransitionCoordinator
+import com.sfedu.securenotes.core.files.StagedFileSet
 import com.sfedu.securenotes.crypto.api.CryptoResult
 import com.sfedu.securenotes.crypto.api.NoteCryptoContext
 import com.sfedu.securenotes.crypto.api.NoteCryptoService
+import com.sfedu.securenotes.data.local.AttachmentProtectionUpdate
 import com.sfedu.securenotes.data.local.CategoryDao
 import com.sfedu.securenotes.data.local.NoteDao
 import com.sfedu.securenotes.data.local.NoteEntity
@@ -19,6 +22,7 @@ import com.sfedu.securenotes.domain.usecase.ProtectedOpened
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -33,6 +37,7 @@ internal class ProtectedNoteUseCasesImpl(
     private val sessionManager: SessionManager,
     private val transactionRunner: TransactionRunner,
     private val bodyCommitter: NoteBodyCommitter,
+    private val fileTransitionCoordinator: FileTransitionCoordinator,
     private val keyedMutex: KeyedMutex<UUID>,
     private val clock: () -> Long = System::currentTimeMillis,
     private val uuidGenerator: () -> UUID = UUID::randomUUID,
@@ -162,18 +167,6 @@ internal class ProtectedNoteUseCasesImpl(
                     return@withLock AppResult.Success(Unit)
                 }
 
-                val attachmentsCheck = executeRepositoryCall {
-                    AppResult.Success(noteDao.getAttachmentIdsForNote(id))
-                }
-                val attachmentIds = when (attachmentsCheck) {
-                    is AppResult.Success -> attachmentsCheck.value
-                    is AppResult.Failure -> return@withLock attachmentsCheck
-                }
-                if (attachmentIds.isNotEmpty()) {
-                    // Attachment copy-on-write transition is owned by SN-22 (FileTransitionCoordinator).
-                    return@withLock AppResult.Failure(AppFailure.INTERNAL_ERROR)
-                }
-
                 if (enable) {
                     switchOrdinaryToProtected(note, admittedEpoch)
                 } else {
@@ -278,7 +271,7 @@ internal class ProtectedNoteUseCasesImpl(
             is CryptoResult.Ok -> encrypted.value
             is CryptoResult.Err -> return AppResult.Failure(encrypted.code.toAppFailure())
         }
-        return commitProtectionSwitch(
+        return executeProtectionTransition(
             note = note,
             targetProtected = true,
             plainContent = null,
@@ -301,25 +294,85 @@ internal class ProtectedNoteUseCasesImpl(
             is CryptoResult.Ok -> decrypted.value
             is CryptoResult.Err -> return AppResult.Failure(decrypted.code.toAppFailure())
         }
-        return try {
+        val plainContent = try {
             if (sessionManager.tryAdmitUnlockedCommit(expectedEpoch = admittedEpoch) == null) {
-                AppResult.Failure(AppFailure.ACCESS_DENIED)
-            } else {
-                val result = commitProtectionSwitch(
-                    note = note,
-                    targetProtected = false,
-                    plainContent = plaintextBytes.toString(Charsets.UTF_8),
-                    encryptedContent = null,
-                    admittedEpoch = admittedEpoch
-                )
-                if (result is AppResult.Success) {
-                    sessionManager.revokeEditLeaseForNote(note.id)
-                }
-                result
+                return AppResult.Failure(AppFailure.ACCESS_DENIED)
             }
+            plaintextBytes.toString(Charsets.UTF_8)
         } finally {
             plaintextBytes.fill(0)
         }
+        return executeProtectionTransition(
+            note = note,
+            targetProtected = false,
+            plainContent = plainContent,
+            encryptedContent = null,
+            admittedEpoch = admittedEpoch
+        )
+    }
+
+    private suspend fun executeProtectionTransition(
+        note: NoteEntity,
+        targetProtected: Boolean,
+        plainContent: String?,
+        encryptedContent: ByteArray?,
+        admittedEpoch: Long
+    ): AppResult<Unit> {
+        if (sessionManager.tryAdmitUnlockedCommit(expectedEpoch = admittedEpoch) == null) {
+            return AppResult.Failure(AppFailure.ACCESS_DENIED)
+        }
+
+        val staged = when (
+            val stageResult = fileTransitionCoordinator.stageChangeProtection(
+                noteId = note.id,
+                targetProtected = targetProtected,
+                expectedRevision = note.revision
+            )
+        ) {
+            is AppResult.Success -> stageResult.value
+            is AppResult.Failure -> return stageResult
+        }
+
+        var committed = false
+        val commitResult = try {
+            if (sessionManager.tryAdmitUnlockedCommit(expectedEpoch = admittedEpoch) == null) {
+                return AppResult.Failure(AppFailure.ACCESS_DENIED)
+            }
+            when (val promoteResult = fileTransitionCoordinator.promoteNewFiles(staged)) {
+                is AppResult.Success -> Unit
+                is AppResult.Failure -> return promoteResult
+            }
+            val result = commitProtectionSwitch(
+                note = note,
+                targetProtected = targetProtected,
+                plainContent = plainContent,
+                encryptedContent = encryptedContent,
+                admittedEpoch = admittedEpoch,
+                staged = staged
+            )
+            if (result is AppResult.Success) {
+                committed = true
+            }
+            result
+        } finally {
+            if (!committed) {
+                fileTransitionCoordinator.abortBeforeCommit(staged)
+            }
+        }
+
+        if (commitResult is AppResult.Success) {
+            if (!targetProtected) {
+                sessionManager.revokeEditLeaseForNote(note.id)
+            }
+            withContext(ioDispatcher + NonCancellable) {
+                try {
+                    fileTransitionCoordinator.cleanupAfterCommit(staged)
+                } catch (_: Exception) {
+                    // Best-effort cleanup after committed Room transaction; startup reconciliation handles leftovers.
+                }
+            }
+        }
+        return commitResult
     }
 
     private suspend fun commitProtectionSwitch(
@@ -327,9 +380,18 @@ internal class ProtectedNoteUseCasesImpl(
         targetProtected: Boolean,
         plainContent: String?,
         encryptedContent: ByteArray?,
-        admittedEpoch: Long
-    ): AppResult<Unit> =
-        executeRepositoryCall {
+        admittedEpoch: Long,
+        staged: StagedFileSet
+    ): AppResult<Unit> {
+        val attachmentUpdates = staged.files.map { entry ->
+            AttachmentProtectionUpdate(
+                attachmentId = entry.attachmentId,
+                storageName = entry.newStorageName,
+                isEncrypted = entry.newIsEncrypted,
+                sizeBytes = entry.plaintextSizeBytes
+            )
+        }
+        return executeRepositoryCall {
             transactionRunner.runInTransaction {
                 if (sessionManager.tryAdmitUnlockedCommit(expectedEpoch = admittedEpoch) == null) {
                     return@runInTransaction AppResult.Failure(AppFailure.ACCESS_DENIED)
@@ -341,7 +403,7 @@ internal class ProtectedNoteUseCasesImpl(
                     encryptedContent = encryptedContent,
                     expectedRevision = note.revision,
                     updatedAt = clock(),
-                    attachmentUpdates = emptyList()
+                    attachmentUpdates = attachmentUpdates
                 )
                 if (switched) {
                     AppResult.Success(Unit)
@@ -354,6 +416,7 @@ internal class ProtectedNoteUseCasesImpl(
                 }
             }
         }
+    }
 
     private suspend fun readNoteSafely(id: UUID): AppResult<NoteEntity?> =
         executeRepositoryCall {

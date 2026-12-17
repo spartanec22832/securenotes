@@ -11,13 +11,23 @@ import com.sfedu.securenotes.core.auth.SessionState
 import com.sfedu.securenotes.core.auth.SessionUnlockResult
 import com.sfedu.securenotes.core.auth.VaultStateRepository
 import com.sfedu.securenotes.core.auth.VaultStorageResult
+import com.sfedu.securenotes.core.files.AttachmentFileTransitionCoordinator
+import com.sfedu.securenotes.core.files.FileTransitionCoordinator
+import com.sfedu.securenotes.core.files.MAX_ATTACHMENT_SIZE_BYTES
+import com.sfedu.securenotes.core.files.PrivateAttachmentStorage
+import com.sfedu.securenotes.core.files.StagedFileSet
 import com.sfedu.securenotes.core.session.BackgroundBodySaverImpl
 import com.sfedu.securenotes.core.session.BackgroundSavePermit
 import com.sfedu.securenotes.core.session.PendingBodySave
+import com.sfedu.securenotes.crypto.api.AttachmentCryptoContext
+import com.sfedu.securenotes.crypto.api.AttachmentCryptoService
 import com.sfedu.securenotes.crypto.api.CryptoError
 import com.sfedu.securenotes.crypto.api.CryptoResult
+import com.sfedu.securenotes.crypto.api.FileCryptoReceipt
 import com.sfedu.securenotes.crypto.api.NoteCryptoContext
 import com.sfedu.securenotes.crypto.api.NoteCryptoService
+import com.sfedu.securenotes.data.local.AttachmentDao
+import com.sfedu.securenotes.data.local.AttachmentEntity
 import com.sfedu.securenotes.data.local.CategoryDao
 import com.sfedu.securenotes.data.local.CategoryEntity
 import com.sfedu.securenotes.data.local.NoteDao
@@ -61,10 +71,20 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class ProtectedNoteUseCasesUnitTest {
 
@@ -74,19 +94,27 @@ class ProtectedNoteUseCasesUnitTest {
     private val activeJobs = mutableListOf<Job>()
 
     private lateinit var noteDao: FakeNoteDao
+    private lateinit var attachmentDao: FakeAttachmentDao
     private lateinit var categoryDao: FakeCategoryDao
     private lateinit var cryptoService: FakeNoteCryptoService
+    private lateinit var attachmentCryptoService: FakeAttachmentCryptoService
+    private lateinit var attachmentStorage: PrivateAttachmentStorage
+    private lateinit var coordinator: SpyFileTransitionCoordinator
     private lateinit var clock: FakeClock
     private lateinit var sessionManager: SessionManager
     private lateinit var useCases: ProtectedNoteUseCasesImpl
     private lateinit var backgroundSaver: BackgroundBodySaverImpl
+    private var onBeforeTransaction: (() -> Unit)? = null
     private var wallClock = 1_000L
 
     @Before
     fun setUp() = runBlocking {
-        noteDao = FakeNoteDao()
+        attachmentDao = FakeAttachmentDao()
+        noteDao = FakeNoteDao(attachmentDao)
         categoryDao = FakeCategoryDao()
         cryptoService = FakeNoteCryptoService()
+        attachmentCryptoService = FakeAttachmentCryptoService()
+        attachmentStorage = PrivateAttachmentStorage(rootDir = tempFolder.newFolder("attachments_root"))
         clock = FakeClock()
 
         val ds = createDataStore("protected_uc_${UUID.randomUUID()}.preferences_pb")
@@ -105,9 +133,21 @@ class ProtectedNoteUseCasesUnitTest {
         val mutex = Mutex()
         val txRunner = object : TransactionRunner {
             override suspend fun <T> runInTransaction(block: suspend () -> T): T =
-                mutex.withLock { block() }
+                mutex.withLock {
+                    onBeforeTransaction?.invoke()
+                    block()
+                }
         }
         val keyedMutex = KeyedMutex<UUID>()
+        coordinator = SpyFileTransitionCoordinator(
+            AttachmentFileTransitionCoordinator(
+                noteDao = noteDao,
+                attachmentDao = attachmentDao,
+                storage = attachmentStorage,
+                attachmentCryptoService = attachmentCryptoService,
+                keyedMutex = keyedMutex
+            )
+        )
         val committer = NoteBodyCommitter(
             noteDao = noteDao,
             noteCryptoService = cryptoService,
@@ -123,6 +163,7 @@ class ProtectedNoteUseCasesUnitTest {
             sessionManager = sessionManager,
             transactionRunner = txRunner,
             bodyCommitter = committer,
+            fileTransitionCoordinator = coordinator,
             keyedMutex = keyedMutex,
             clock = { ++wallClock },
             ioDispatcher = Dispatchers.IO
@@ -441,16 +482,6 @@ class ProtectedNoteUseCasesUnitTest {
             useCases.setProtection(ordinaryId, enable = false, grant = openToken)
         )
 
-        // Notes with attachments fail safely in SN-21 (COW handled by SN-22)
-        noteDao.attachmentsByNote[ordinaryId] = listOf(UUID.randomUUID())
-        val unprotectTokenBlocked = issueToken(ordinaryId, ProtectedAction.DISABLE_PROTECTION)
-        assertEquals(
-            AppResult.Failure(AppFailure.INTERNAL_ERROR),
-            useCases.setProtection(ordinaryId, enable = false, grant = unprotectTokenBlocked)
-        )
-        assertTrue(noteDao.getById(ordinaryId)!!.isProtected)
-        noteDao.attachmentsByNote.remove(ordinaryId)
-
         // Valid DISABLE_PROTECTION token decrypts and revokes active edit lease
         val lease = (useCases.open(ordinaryId, issueToken(ordinaryId, ProtectedAction.OPEN)) as AppResult.Success).value.lease
         assertTrue(sessionManager.isEditLeaseValid(lease, ordinaryId))
@@ -458,11 +489,20 @@ class ProtectedNoteUseCasesUnitTest {
         val disableToken = issueToken(ordinaryId, ProtectedAction.DISABLE_PROTECTION)
         assertEquals(AppResult.Success(Unit), useCases.setProtection(ordinaryId, enable = false, grant = disableToken))
         assertFalse(sessionManager.isEditLeaseValid(lease, ordinaryId))
+        // Reusing consumed DISABLE_PROTECTION token fails
+        assertEquals(
+            AppResult.Failure(AppFailure.ACCESS_DENIED),
+            useCases.setProtection(ordinaryId, enable = false, grant = disableToken)
+        )
         val unprotectedEntity = noteDao.getById(ordinaryId)!!
         assertFalse(unprotectedEntity.isProtected)
         assertEquals("Plain body", unprotectedEntity.plainContent)
         assertNull(unprotectedEntity.encryptedContent)
         assertEquals(2L, unprotectedEntity.revision)
+
+        // Idempotent when already in target protection state
+        assertEquals(AppResult.Success(Unit), useCases.setProtection(ordinaryId, enable = false, grant = issueToken(ordinaryId, ProtectedAction.DISABLE_PROTECTION)))
+        assertEquals(2L, noteDao.getById(ordinaryId)!!.revision)
 
         // Re-protect and test deleteNote requires DELETE_NOTE token
         assertEquals(AppResult.Success(Unit), useCases.setProtection(ordinaryId, enable = true))
@@ -476,6 +516,340 @@ class ProtectedNoteUseCasesUnitTest {
         val deleteToken = issueToken(ordinaryId, ProtectedAction.DELETE_NOTE)
         assertEquals(AppResult.Success(Unit), useCases.deleteNote(ordinaryId, grant = deleteToken))
         assertNull(noteDao.getById(ordinaryId))
+    }
+
+    @Test
+    fun setProtectionWithAttachmentsSwitchesBothDirectionsAndUpdatesMetadataAndFiles() = runBlocking {
+        unlockSession()
+        val catId = UUID.randomUUID()
+        categoryDao.insert(CategoryEntity(catId, "Work", 10L))
+
+        val noteId = UUID.randomUUID()
+        val originalBody = "Ordinary note with attachments \uD83D\uDCCE"
+        noteDao.insert(
+            NoteEntity(
+                id = noteId,
+                title = "Attachments Note",
+                plainContent = originalBody,
+                encryptedContent = null,
+                isProtected = false,
+                categoryId = catId,
+                isFavorite = true,
+                createdAt = 50L,
+                updatedAt = 100L,
+                revision = 2L
+            )
+        )
+        val payload1 = "First attachment plaintext".toByteArray(Charsets.UTF_8)
+        val payload2 = ByteArray(12_000) { (it % 251).toByte() }
+        val att1 = insertAttachmentFile(noteId, isEncrypted = false, bytes = payload1, name = "doc1.txt")
+        val att2 = insertAttachmentFile(noteId, isEncrypted = false, bytes = payload2, name = "blob2.bin")
+
+        // Unrelated note's attachment must remain untouched by cleanupAfterCommit
+        val otherNoteId = UUID.randomUUID()
+        noteDao.insert(
+            NoteEntity(
+                id = otherNoteId,
+                title = "Other",
+                plainContent = "Other body",
+                encryptedContent = null,
+                isProtected = false,
+                categoryId = null,
+                isFavorite = false,
+                createdAt = 50L,
+                updatedAt = 50L,
+                revision = 0L
+            )
+        )
+        val otherAtt = insertAttachmentFile(otherNoteId, isEncrypted = false, bytes = "other".toByteArray(), name = "other.txt")
+
+        // 1) ordinary -> protected
+        assertEquals(AppResult.Success(Unit), useCases.setProtection(noteId, enable = true))
+        assertEquals(1, coordinator.stageCalls)
+        assertEquals(1, coordinator.promoteCalls)
+        assertEquals(0, coordinator.abortCalls)
+        assertEquals(1, coordinator.cleanupCalls)
+
+        val protectedNote = noteDao.getById(noteId)!!
+        assertTrue(protectedNote.isProtected)
+        assertNull(protectedNote.plainContent)
+        assertNotNull(protectedNote.encryptedContent)
+        assertEquals(3L, protectedNote.revision)
+        assertTrue(protectedNote.updatedAt > 100L)
+        assertEquals("Attachments Note", protectedNote.title)
+        assertEquals(catId, protectedNote.categoryId)
+        assertTrue(protectedNote.isFavorite)
+
+        val protAtt1 = attachmentDao.getById(att1.id)!!
+        val protAtt2 = attachmentDao.getById(att2.id)!!
+        assertTrue(protAtt1.isEncrypted)
+        assertTrue(protAtt2.isEncrypted)
+        assertNotEquals(att1.storageName, protAtt1.storageName)
+        assertNotEquals(att2.storageName, protAtt2.storageName)
+        assertEquals(payload1.size.toLong(), protAtt1.sizeBytes)
+        assertEquals(payload2.size.toLong(), protAtt2.sizeBytes)
+
+        assertFalse(attachmentStorage.attachmentFileExists(att1.storageName))
+        assertFalse(attachmentStorage.attachmentFileExists(att2.storageName))
+        assertTrue(attachmentStorage.attachmentFileExists(protAtt1.storageName))
+        assertTrue(attachmentStorage.attachmentFileExists(protAtt2.storageName))
+        assertTrue(attachmentStorage.attachmentFileExists(otherAtt.storageName))
+        assertTrue(attachmentStorage.stagingDir.listFiles().orEmpty().isEmpty())
+        assertFalse(attachmentStorage.resolveAttachmentFile(protAtt1.storageName).readBytes().contentEquals(payload1))
+
+        // Open protected note and verify body + lease
+        val opened = (useCases.open(noteId, issueToken(noteId, ProtectedAction.OPEN)) as AppResult.Success).value
+        assertEquals(originalBody, opened.snapshot.markdown)
+        assertTrue(sessionManager.isEditLeaseValid(opened.lease, noteId))
+
+        // 2) protected -> ordinary
+        val disableToken = issueToken(noteId, ProtectedAction.DISABLE_PROTECTION)
+        val updatedAtBeforeUnprotect = protectedNote.updatedAt
+        assertEquals(
+            AppResult.Success(Unit),
+            useCases.setProtection(noteId, enable = false, grant = disableToken)
+        )
+        assertEquals(2, coordinator.stageCalls)
+        assertEquals(2, coordinator.promoteCalls)
+        assertEquals(0, coordinator.abortCalls)
+        assertEquals(2, coordinator.cleanupCalls)
+        assertFalse(sessionManager.isEditLeaseValid(opened.lease, noteId))
+
+        val ordinaryNote = noteDao.getById(noteId)!!
+        assertFalse(ordinaryNote.isProtected)
+        assertEquals(originalBody, ordinaryNote.plainContent)
+        assertNull(ordinaryNote.encryptedContent)
+        assertEquals(4L, ordinaryNote.revision)
+        assertTrue(ordinaryNote.updatedAt > updatedAtBeforeUnprotect)
+
+        val finalAtt1 = attachmentDao.getById(att1.id)!!
+        val finalAtt2 = attachmentDao.getById(att2.id)!!
+        assertFalse(finalAtt1.isEncrypted)
+        assertFalse(finalAtt2.isEncrypted)
+        assertNotEquals(protAtt1.storageName, finalAtt1.storageName)
+        assertNotEquals(protAtt2.storageName, finalAtt2.storageName)
+        assertFalse(attachmentStorage.attachmentFileExists(protAtt1.storageName))
+        assertFalse(attachmentStorage.attachmentFileExists(protAtt2.storageName))
+        assertTrue(attachmentStorage.attachmentFileExists(finalAtt1.storageName))
+        assertTrue(attachmentStorage.attachmentFileExists(finalAtt2.storageName))
+        assertArrayEquals(payload1, attachmentStorage.resolveAttachmentFile(finalAtt1.storageName).readBytes())
+        assertArrayEquals(payload2, attachmentStorage.resolveAttachmentFile(finalAtt2.storageName).readBytes())
+        assertTrue(attachmentStorage.attachmentFileExists(otherAtt.storageName))
+        assertArrayEquals("other".toByteArray(), attachmentStorage.resolveAttachmentFile(otherAtt.storageName).readBytes())
+        assertTrue(attachmentStorage.stagingDir.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun setProtectionRejectsLockedSessionAndInvalidTokensWithoutTouchingRoomOrFiles() = runBlocking {
+        unlockSession()
+        val ordinaryId = UUID.randomUUID()
+        noteDao.insert(
+            NoteEntity(
+                id = ordinaryId,
+                title = "Plain",
+                plainContent = "Plain text",
+                encryptedContent = null,
+                isProtected = false,
+                categoryId = null,
+                isFavorite = false,
+                createdAt = 10L,
+                updatedAt = 10L,
+                revision = 0L
+            )
+        )
+        val plainAtt = insertAttachmentFile(ordinaryId, isEncrypted = false, bytes = "att".toByteArray(), name = "a.txt")
+
+        // Locked session rejects enable = true without calling crypto or coordinator
+        sessionManager.lock()
+        assertEquals(AppResult.Failure(AppFailure.ACCESS_DENIED), useCases.setProtection(ordinaryId, enable = true))
+        assertEquals(0, cryptoService.encryptCalls)
+        assertEquals(0, coordinator.stageCalls)
+        assertFalse(noteDao.getById(ordinaryId)!!.isProtected)
+        assertTrue(attachmentStorage.attachmentFileExists(plainAtt.storageName))
+
+        // Switch to protected, then test invalid tokens for enable = false
+        unlockSession()
+        assertEquals(AppResult.Success(Unit), useCases.setProtection(ordinaryId, enable = true))
+        val protCipher = noteDao.getById(ordinaryId)!!.encryptedContent!!.copyOf()
+        val protStorageName = attachmentDao.getById(plainAtt.id)!!.storageName
+        val stageCallsBefore = coordinator.stageCalls
+
+        val wrongActionToken = issueToken(ordinaryId, ProtectedAction.DELETE_NOTE)
+        val wrongNoteToken = issueToken(UUID.randomUUID(), ProtectedAction.DISABLE_PROTECTION)
+        val expiredToken = issueToken(ordinaryId, ProtectedAction.DISABLE_PROTECTION)
+        clock.advanceBy(SessionManager.MAX_ACTION_TOKEN_TTL_MS)
+
+        assertEquals(AppResult.Failure(AppFailure.ACCESS_DENIED), useCases.setProtection(ordinaryId, enable = false, grant = null))
+        assertEquals(AppResult.Failure(AppFailure.ACCESS_DENIED), useCases.setProtection(ordinaryId, enable = false, grant = wrongActionToken))
+        assertEquals(AppResult.Failure(AppFailure.ACCESS_DENIED), useCases.setProtection(ordinaryId, enable = false, grant = wrongNoteToken))
+        assertEquals(AppResult.Failure(AppFailure.ACCESS_DENIED), useCases.setProtection(ordinaryId, enable = false, grant = expiredToken))
+
+        // Issued valid token becomes invalid after session lock
+        val lockedOutToken = issueToken(ordinaryId, ProtectedAction.DISABLE_PROTECTION)
+        sessionManager.lock()
+        assertEquals(AppResult.Failure(AppFailure.ACCESS_DENIED), useCases.setProtection(ordinaryId, enable = false, grant = lockedOutToken))
+
+        assertEquals(stageCallsBefore, coordinator.stageCalls)
+        val currentNote = noteDao.getById(ordinaryId)!!
+        assertTrue(currentNote.isProtected)
+        assertArrayEquals(protCipher, currentNote.encryptedContent)
+        assertEquals(1L, currentNote.revision)
+        assertTrue(attachmentStorage.attachmentFileExists(protStorageName))
+        assertEquals(setOf(protStorageName), attachmentStorage.attachmentsDir.listFiles().orEmpty().map { it.name }.toSet())
+    }
+
+    @Test
+    fun setProtectionAbortsBeforeCommitAndPreservesLastCommittedVersionOnErrorsAndConflicts() = runBlocking {
+        unlockSession()
+        val noteId = UUID.randomUUID()
+        val initialBody = "Committed plaintext body"
+        noteDao.insert(
+            NoteEntity(
+                id = noteId,
+                title = "Resilient",
+                plainContent = initialBody,
+                encryptedContent = null,
+                isProtected = false,
+                categoryId = null,
+                isFavorite = false,
+                createdAt = 10L,
+                updatedAt = 10L,
+                revision = 0L
+            )
+        )
+        val att1 = insertAttachmentFile(noteId, isEncrypted = false, bytes = "file-one".toByteArray(), name = "1.txt")
+        val att2 = insertAttachmentFile(noteId, isEncrypted = false, bytes = "file-two".toByteArray(), name = "2.txt")
+
+        // 1) Body crypto error before staging -> no files staged, Room untouched
+        cryptoService.forcedEncryptError = CryptoError.KEY_MISSING
+        assertEquals(AppResult.Failure(AppFailure.KEY_MISSING), useCases.setProtection(noteId, enable = true))
+        cryptoService.forcedEncryptError = null
+        assertEquals(0, coordinator.stageCalls)
+        assertFalse(noteDao.getById(noteId)!!.isProtected)
+
+        // 2) Attachment crypto error on 2nd attachment -> staging cleaned, old files & Room intact
+        var attEncryptCount = 0
+        attachmentCryptoService.onEncryptStart = { _, _ ->
+            attEncryptCount++
+            if (attEncryptCount == 2) {
+                attachmentCryptoService.forcedEncryptError = CryptoError.IO_ERROR
+            }
+        }
+        assertEquals(AppResult.Failure(AppFailure.STORAGE_FAILURE), useCases.setProtection(noteId, enable = true))
+        attachmentCryptoService.forcedEncryptError = null
+        attachmentCryptoService.onEncryptStart = null
+        assertTrue(attachmentStorage.stagingDir.listFiles().orEmpty().isEmpty())
+        assertEquals(
+            setOf(att1.storageName, att2.storageName),
+            attachmentStorage.attachmentsDir.listFiles().orEmpty().map { it.name }.toSet()
+        )
+        assertEquals(0L, noteDao.getById(noteId)!!.revision)
+
+        // 3) promoteNewFiles failure -> abortBeforeCommit called, old files & Room intact
+        coordinator.forcedPromoteError = AppResult.Failure(AppFailure.STORAGE_FAILURE)
+        assertEquals(AppResult.Failure(AppFailure.STORAGE_FAILURE), useCases.setProtection(noteId, enable = true))
+        coordinator.forcedPromoteError = null
+        assertEquals(1, coordinator.abortCalls)
+        assertEquals(
+            setOf(att1.storageName, att2.storageName),
+            attachmentStorage.attachmentsDir.listFiles().orEmpty().map { it.name }.toSet()
+        )
+        assertFalse(noteDao.getById(noteId)!!.isProtected)
+
+        // 4) CAS conflict right before Room transaction (after promoteNewFiles) -> abortBeforeCommit removes promoted files
+        onBeforeTransaction = {
+            runBlocking {
+                noteDao.updateOrdinaryBodyRowCas(noteId, "Concurrent edit", expectedRevision = 0L, updatedAt = 999L)
+            }
+            onBeforeTransaction = null
+        }
+        assertEquals(AppResult.Failure(AppFailure.CONFLICT), useCases.setProtection(noteId, enable = true))
+        assertEquals(2, coordinator.abortCalls)
+        assertEquals(
+            setOf(att1.storageName, att2.storageName),
+            attachmentStorage.attachmentsDir.listFiles().orEmpty().map { it.name }.toSet()
+        )
+        val afterConflict = noteDao.getById(noteId)!!
+        assertFalse(afterConflict.isProtected)
+        assertEquals("Concurrent edit", afterConflict.plainContent)
+        assertEquals(1L, afterConflict.revision)
+
+        // 5) Commit ordinary -> protected cleanly, then test failures on protected -> ordinary
+        assertEquals(AppResult.Success(Unit), useCases.setProtection(noteId, enable = true))
+        val protectedSnap = noteDao.getById(noteId)!!
+        val protCipher = protectedSnap.encryptedContent!!.copyOf()
+        val protAtt1 = attachmentDao.getById(att1.id)!!.storageName
+        val protAtt2 = attachmentDao.getById(att2.id)!!.storageName
+
+        // 5a) Integrity error on decrypt -> protected state & files untouched
+        cryptoService.forcedDecryptError = CryptoError.INTEGRITY_CHECK_FAILED
+        assertEquals(
+            AppResult.Failure(AppFailure.INTEGRITY_FAILURE),
+            useCases.setProtection(noteId, enable = false, grant = issueToken(noteId, ProtectedAction.DISABLE_PROTECTION))
+        )
+        cryptoService.forcedDecryptError = null
+        assertTrue(noteDao.getById(noteId)!!.isProtected)
+        assertArrayEquals(protCipher, noteDao.getById(noteId)!!.encryptedContent)
+        assertEquals(setOf(protAtt1, protAtt2), attachmentStorage.attachmentsDir.listFiles().orEmpty().map { it.name }.toSet())
+
+        // 5b) Session locked after promoteNewFiles (right before Room commit) -> ACCESS_DENIED, abortBeforeCommit, protected intact
+        val abortsBeforeLock = coordinator.abortCalls
+        onBeforeTransaction = {
+            sessionManager.lock()
+            onBeforeTransaction = null
+        }
+        assertEquals(
+            AppResult.Failure(AppFailure.ACCESS_DENIED),
+            useCases.setProtection(noteId, enable = false, grant = issueToken(noteId, ProtectedAction.DISABLE_PROTECTION))
+        )
+        assertEquals(abortsBeforeLock + 1, coordinator.abortCalls)
+        assertTrue(attachmentStorage.stagingDir.listFiles().orEmpty().isEmpty())
+        assertEquals(setOf(protAtt1, protAtt2), attachmentStorage.attachmentsDir.listFiles().orEmpty().map { it.name }.toSet())
+        assertTrue(noteDao.getById(noteId)!!.isProtected)
+        assertEquals(2L, noteDao.getById(noteId)!!.revision)
+
+        // 5c) Note deleted before Room transaction -> NOT_FOUND, abortBeforeCommit removes promoted files
+        unlockSession()
+        val abortsBeforeDelete = coordinator.abortCalls
+        onBeforeTransaction = {
+            runBlocking { noteDao.deleteById(noteId) }
+            onBeforeTransaction = null
+        }
+        assertEquals(
+            AppResult.Failure(AppFailure.NOT_FOUND),
+            useCases.setProtection(noteId, enable = false, grant = issueToken(noteId, ProtectedAction.DISABLE_PROTECTION))
+        )
+        assertEquals(abortsBeforeDelete + 1, coordinator.abortCalls)
+        assertEquals(setOf(protAtt1, protAtt2), attachmentStorage.attachmentsDir.listFiles().orEmpty().map { it.name }.toSet())
+    }
+
+    @Test
+    fun setProtectionSucceedsAndRevokesLeaseEvenIfCleanupAfterCommitThrows() = runBlocking {
+        unlockSession()
+        val noteId = UUID.randomUUID()
+        noteDao.insert(
+            NoteEntity(
+                id = noteId,
+                title = "Cleanup resilience",
+                plainContent = "Body",
+                encryptedContent = null,
+                isProtected = false,
+                categoryId = null,
+                isFavorite = false,
+                createdAt = 10L,
+                updatedAt = 10L,
+                revision = 0L
+            )
+        )
+        insertAttachmentFile(noteId, isEncrypted = false, bytes = "bytes".toByteArray(), name = "f.txt")
+        assertEquals(AppResult.Success(Unit), useCases.setProtection(noteId, enable = true))
+        val lease = (useCases.open(noteId, issueToken(noteId, ProtectedAction.OPEN)) as AppResult.Success).value.lease
+
+        coordinator.throwOnCleanup = true
+        val token = issueToken(noteId, ProtectedAction.DISABLE_PROTECTION)
+        assertEquals(AppResult.Success(Unit), useCases.setProtection(noteId, enable = false, grant = token))
+        assertFalse(noteDao.getById(noteId)!!.isProtected)
+        assertFalse(sessionManager.isEditLeaseValid(lease, noteId))
     }
 
     @Test
@@ -631,6 +1005,38 @@ class ProtectedNoteUseCasesUnitTest {
         assertEquals(1L, ordinaryAfter.revision)
     }
 
+    private suspend fun insertAttachmentFile(
+        noteId: UUID,
+        isEncrypted: Boolean,
+        bytes: ByteArray,
+        name: String
+    ): AttachmentEntity {
+        val id = UUID.randomUUID()
+        val storageName = UUID.randomUUID().toString()
+        attachmentStorage.attachmentsDir.mkdirs()
+        val target = attachmentStorage.resolveAttachmentFile(storageName)
+        if (isEncrypted) {
+            val staged = attachmentStorage.stageCryptoOperation { stagingFile ->
+                attachmentCryptoService.encrypt(bytes.inputStream(), stagingFile, AttachmentCryptoContext(noteId, id))
+            } as AppResult.Success
+            attachmentStorage.promoteStagingFile(staged.value.stagingName, storageName)
+        } else {
+            target.writeBytes(bytes)
+        }
+        val entity = AttachmentEntity(
+            id = id,
+            noteId = noteId,
+            displayName = name,
+            mimeType = "application/octet-stream",
+            sizeBytes = bytes.size.toLong(),
+            storageName = storageName,
+            isEncrypted = isEncrypted,
+            createdAt = ++wallClock
+        )
+        attachmentDao.insertAttachmentRow(entity)
+        return entity
+    }
+
     private fun createDataStore(name: String): DataStore<Preferences> {
         val file = File(tempFolder.root, name)
         val job = SupervisorJob()
@@ -739,10 +1145,195 @@ class ProtectedNoteUseCasesUnitTest {
         override suspend fun deleteCategoryRow(categoryId: UUID): Int = 0
     }
 
-    private class FakeNoteDao : NoteDao {
+    private class SpyFileTransitionCoordinator(
+        private val delegate: FileTransitionCoordinator
+    ) : FileTransitionCoordinator {
+        var stageCalls = 0
+        var promoteCalls = 0
+        var abortCalls = 0
+        var cleanupCalls = 0
+        var forcedPromoteError: AppResult.Failure? = null
+        var throwOnCleanup = false
+
+        override suspend fun stageChangeProtection(
+            noteId: UUID,
+            targetProtected: Boolean,
+            expectedRevision: Long
+        ): AppResult<StagedFileSet> {
+            stageCalls++
+            return delegate.stageChangeProtection(noteId, targetProtected, expectedRevision)
+        }
+
+        override suspend fun promoteNewFiles(staged: StagedFileSet): AppResult<Unit> {
+            promoteCalls++
+            forcedPromoteError?.let { return it }
+            return delegate.promoteNewFiles(staged)
+        }
+
+        override suspend fun abortBeforeCommit(staged: StagedFileSet) {
+            abortCalls++
+            delegate.abortBeforeCommit(staged)
+        }
+
+        override suspend fun cleanupAfterCommit(staged: StagedFileSet) {
+            cleanupCalls++
+            if (throwOnCleanup) {
+                throw IllegalStateException("Simulated post-commit cleanup error")
+            }
+            delegate.cleanupAfterCommit(staged)
+        }
+    }
+
+    private class FakeAttachmentCryptoService : AttachmentCryptoService {
+        private val key: SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        private val random = SecureRandom()
+        var onEncryptStart: ((File, AttachmentCryptoContext) -> Unit)? = null
+        var forcedEncryptError: CryptoError? = null
+
+        override fun encrypt(
+            input: InputStream,
+            encryptedStaging: File,
+            context: AttachmentCryptoContext
+        ): CryptoResult<FileCryptoReceipt> {
+            onEncryptStart?.invoke(encryptedStaging, context)
+            forcedEncryptError?.let { return CryptoResult.Err(it) }
+
+            val plaintext = ByteArrayOutputStream()
+            val buf = ByteArray(8 * 1024)
+            var total = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n == -1) break
+                total += n
+                if (total > MAX_ATTACHMENT_SIZE_BYTES) {
+                    return CryptoResult.Err(CryptoError.SIZE_LIMIT_EXCEEDED)
+                }
+                plaintext.write(buf, 0, n)
+            }
+            val iv = ByteArray(12).also { random.nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad(context))
+            val ciphertextAndTag = cipher.doFinal(plaintext.toByteArray())
+            Files.newOutputStream(
+                encryptedStaging.toPath(),
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE
+            ).use { out ->
+                out.write(MAGIC)
+                out.write(iv)
+                out.write(ciphertextAndTag)
+            }
+            return CryptoResult.Ok(FileCryptoReceipt(total))
+        }
+
+        override fun decryptForUnprotect(
+            encryptedFile: File,
+            plaintextStaging: File,
+            context: AttachmentCryptoContext
+        ): CryptoResult<FileCryptoReceipt> {
+            val all = encryptedFile.readBytes()
+            if (all.size < 4 + 12 + 16 || !all.copyOfRange(0, 4).contentEquals(MAGIC)) {
+                return CryptoResult.Err(CryptoError.INVALID_PAYLOAD)
+            }
+            val iv = all.copyOfRange(4, 16)
+            val ct = all.copyOfRange(16, all.size)
+            val plain = try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                cipher.updateAAD(aad(context))
+                cipher.doFinal(ct)
+            } catch (_: AEADBadTagException) {
+                return CryptoResult.Err(CryptoError.INTEGRITY_CHECK_FAILED)
+            }
+            Files.newOutputStream(
+                plaintextStaging.toPath(),
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE
+            ).use { out ->
+                out.write(plain)
+            }
+            return CryptoResult.Ok(FileCryptoReceipt(plain.size.toLong()))
+        }
+
+        private fun aad(context: AttachmentCryptoContext): ByteArray =
+            ByteBuffer.allocate(32)
+                .putLong(context.noteId.mostSignificantBits)
+                .putLong(context.noteId.leastSignificantBits)
+                .putLong(context.attachmentId.mostSignificantBits)
+                .putLong(context.attachmentId.leastSignificantBits)
+                .array()
+
+        private companion object {
+            val MAGIC = byteArrayOf(0x53, 0x4E, 0x43, 0x46)
+        }
+    }
+
+    private class FakeAttachmentDao : AttachmentDao {
+        private val items = linkedMapOf<UUID, AttachmentEntity>()
+        private val state = MutableStateFlow<List<AttachmentEntity>>(emptyList())
+
+        private fun notifyChanged() {
+            state.value = items.values.sortedWith(
+                compareBy<AttachmentEntity> { it.createdAt }.thenBy { it.id.toString() }
+            )
+        }
+
+        override fun observeByNoteId(noteId: UUID): Flow<List<AttachmentEntity>> =
+            state.map { list -> list.filter { it.noteId == noteId } }
+
+        override suspend fun getByNoteId(noteId: UUID): List<AttachmentEntity> =
+            items.values.filter { it.noteId == noteId }
+
+        override suspend fun getById(id: UUID): AttachmentEntity? = items[id]
+
+        override suspend fun getAllStorageNames(): List<String> =
+            items.values.map { it.storageName }
+
+        override suspend fun insertAttachmentRow(attachment: AttachmentEntity) {
+            items[attachment.id] = attachment
+            notifyChanged()
+        }
+
+        override suspend fun deleteAttachmentRow(attachmentId: UUID): Int =
+            if (items.remove(attachmentId) != null) {
+                notifyChanged()
+                1
+            } else {
+                0
+            }
+
+        override suspend fun bumpNoteRevisionForAttachmentCas(
+            noteId: UUID,
+            expectedRevision: Long,
+            expectedProtected: Boolean,
+            updatedAt: Long
+        ): Int = 0
+
+        fun updateForProtectionSwitch(
+            attachmentId: UUID,
+            noteId: UUID,
+            storageName: String,
+            isEncrypted: Boolean,
+            sizeBytes: Long
+        ): Int {
+            val existing = items[attachmentId] ?: return 0
+            if (existing.noteId != noteId) return 0
+            items[attachmentId] = existing.copy(
+                storageName = storageName,
+                isEncrypted = isEncrypted,
+                sizeBytes = sizeBytes
+            )
+            notifyChanged()
+            return 1
+        }
+    }
+
+    private class FakeNoteDao(
+        private val attachmentDao: FakeAttachmentDao
+    ) : NoteDao {
         private val notes = linkedMapOf<UUID, NoteEntity>()
         private val state = MutableStateFlow<List<NoteEntity>>(emptyList())
-        val attachmentsByNote = hashMapOf<UUID, List<UUID>>()
 
         private fun notifyChanged() {
             state.value = notes.values.map { it.copy(encryptedContent = it.encryptedContent?.copyOf()) }
@@ -839,7 +1430,7 @@ class ProtectedNoteUseCasesUnitTest {
         }
 
         override suspend fun getAttachmentIdsForNote(noteId: UUID): List<UUID> =
-            attachmentsByNote[noteId].orEmpty()
+            attachmentDao.getByNoteId(noteId).map { it.id }
 
         override suspend fun updateNoteProtectionRowCas(
             noteId: UUID,
@@ -869,7 +1460,13 @@ class ProtectedNoteUseCasesUnitTest {
             storageName: String,
             isEncrypted: Boolean,
             sizeBytes: Long
-        ): Int = 0
+        ): Int = attachmentDao.updateForProtectionSwitch(
+            attachmentId = attachmentId,
+            noteId = noteId,
+            storageName = storageName,
+            isEncrypted = isEncrypted,
+            sizeBytes = sizeBytes
+        )
     }
 
     private companion object {

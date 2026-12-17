@@ -19,10 +19,15 @@ import com.sfedu.securenotes.core.auth.SessionUnlockResult
 import com.sfedu.securenotes.core.auth.VaultStateRepository
 import com.sfedu.securenotes.core.auth.VaultStorageResult
 import com.sfedu.securenotes.core.database.AppDatabase
+import com.sfedu.securenotes.core.files.AttachmentFileTransitionCoordinator
+import com.sfedu.securenotes.core.files.PrivateAttachmentStorage
 import com.sfedu.securenotes.core.session.BackgroundBodySaverImpl
 import com.sfedu.securenotes.core.session.PendingBodySave
+import com.sfedu.securenotes.crypto.api.AttachmentCryptoContext
+import com.sfedu.securenotes.crypto.api.AttachmentCryptoService
 import com.sfedu.securenotes.crypto.api.CryptoError
 import com.sfedu.securenotes.crypto.api.CryptoResult
+import com.sfedu.securenotes.crypto.api.FileCryptoReceipt
 import com.sfedu.securenotes.crypto.api.NoteCryptoContext
 import com.sfedu.securenotes.crypto.api.NoteCryptoService
 import com.sfedu.securenotes.data.local.CategoryEntity
@@ -50,6 +55,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.security.KeyStore
 import java.util.UUID
@@ -111,6 +117,26 @@ class ProtectedNoteCryptoInstrumentedTest {
 
         val cryptoService = IsolatedAliasKeystoreNoteCryptoService(TEST_KEY_ALIAS)
         val keyedMutex = KeyedMutex<UUID>()
+        val storage = PrivateAttachmentStorage(rootDir = testDir)
+        val fileTransitionCoordinator = AttachmentFileTransitionCoordinator(
+            noteDao = db.noteDao(),
+            attachmentDao = db.attachmentDao(),
+            storage = storage,
+            attachmentCryptoService = object : AttachmentCryptoService {
+                override fun encrypt(
+                    input: InputStream,
+                    encryptedStaging: File,
+                    context: AttachmentCryptoContext
+                ): CryptoResult<FileCryptoReceipt> = CryptoResult.Err(CryptoError.INTERNAL_ERROR)
+
+                override fun decryptForUnprotect(
+                    encryptedFile: File,
+                    plaintextStaging: File,
+                    context: AttachmentCryptoContext
+                ): CryptoResult<FileCryptoReceipt> = CryptoResult.Err(CryptoError.INTERNAL_ERROR)
+            },
+            keyedMutex = keyedMutex
+        )
         val committer = NoteBodyCommitter(
             noteDao = db.noteDao(),
             noteCryptoService = cryptoService,
@@ -126,6 +152,7 @@ class ProtectedNoteCryptoInstrumentedTest {
             sessionManager = sessionManager,
             transactionRunner = txRunner,
             bodyCommitter = committer,
+            fileTransitionCoordinator = fileTransitionCoordinator,
             keyedMutex = keyedMutex,
             clock = { ++currentTime },
             ioDispatcher = Dispatchers.IO
@@ -251,6 +278,48 @@ class ProtectedNoteCryptoInstrumentedTest {
             "Always available after unlock",
             (noteRepository.loadOrdinaryBody(ordinaryId) as AppResult.Success).value.markdown
         )
+    }
+
+    @Test
+    fun setProtectionTogglesOrdinaryAndProtectedNotesWithRealRoomAndAndroidKeyStore() = runBlocking {
+        unlockSession()
+        val ordinaryText = "Ordinary note ready to protect \uD83D\uDD12"
+        val noteId = (noteRepository.createOrdinary(
+            CreateNoteInput(title = "Toggle Target", markdown = ordinaryText, isFavorite = true)
+        ) as AppResult.Success).value
+
+        // ordinary -> protected
+        assertEquals(AppResult.Success(Unit), useCases.setProtection(noteId, enable = true))
+        val protectedEntity = db.noteDao().getById(noteId)!!
+        assertTrue(protectedEntity.isProtected)
+        assertNull(protectedEntity.plainContent)
+        assertNotNull(protectedEntity.encryptedContent)
+        assertEquals(1L, protectedEntity.revision)
+
+        val opened = (useCases.open(noteId, issueToken(noteId, ProtectedAction.OPEN)) as AppResult.Success).value
+        assertEquals(ordinaryText, opened.snapshot.markdown)
+        assertTrue(sessionManager.isEditLeaseValid(opened.lease, noteId))
+
+        // protected -> ordinary without valid DISABLE_PROTECTION token fails
+        assertEquals(
+            AppResult.Failure(AppFailure.ACCESS_DENIED),
+            useCases.setProtection(noteId, enable = false, grant = null)
+        )
+        assertEquals(
+            AppResult.Failure(AppFailure.ACCESS_DENIED),
+            useCases.setProtection(noteId, enable = false, grant = issueToken(noteId, ProtectedAction.OPEN))
+        )
+        assertTrue(db.noteDao().getById(noteId)!!.isProtected)
+
+        // protected -> ordinary with valid DISABLE_PROTECTION token succeeds and revokes lease
+        val disableToken = issueToken(noteId, ProtectedAction.DISABLE_PROTECTION)
+        assertEquals(AppResult.Success(Unit), useCases.setProtection(noteId, enable = false, grant = disableToken))
+        assertFalse(sessionManager.isEditLeaseValid(opened.lease, noteId))
+        val ordinaryAfter = db.noteDao().getById(noteId)!!
+        assertFalse(ordinaryAfter.isProtected)
+        assertEquals(ordinaryText, ordinaryAfter.plainContent)
+        assertNull(ordinaryAfter.encryptedContent)
+        assertEquals(2L, ordinaryAfter.revision)
     }
 
     private suspend fun unlockSession() {

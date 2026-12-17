@@ -29,6 +29,8 @@ import com.sfedu.securenotes.crypto.api.AttachmentCryptoService
 import com.sfedu.securenotes.crypto.api.CryptoError
 import com.sfedu.securenotes.crypto.api.CryptoResult
 import com.sfedu.securenotes.crypto.api.FileCryptoReceipt
+import com.sfedu.securenotes.crypto.api.NoteCryptoContext
+import com.sfedu.securenotes.crypto.api.NoteCryptoService
 import com.sfedu.securenotes.data.local.AttachmentProtectionUpdate
 import com.sfedu.securenotes.data.local.NoteEntity
 import com.sfedu.securenotes.domain.auth.ProtectedAccessResult
@@ -36,6 +38,7 @@ import com.sfedu.securenotes.domain.auth.ProtectedAction
 import com.sfedu.securenotes.domain.auth.ProtectedEditLease
 import com.sfedu.securenotes.domain.model.AppFailure
 import com.sfedu.securenotes.domain.model.AppResult
+import com.sfedu.securenotes.domain.model.CreateNoteInput
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -83,8 +86,10 @@ class ProtectedAttachmentTransitionInstrumentedTest {
     private lateinit var sessionManager: SessionManager
     private lateinit var storage: PrivateAttachmentStorage
     private lateinit var cryptoService: IsolatedAliasKeystoreAttachmentCryptoService
+    private lateinit var noteCryptoService: IsolatedAliasKeystoreNoteCryptoService
     private lateinit var repository: RoomAttachmentRepository
     private lateinit var coordinator: AttachmentFileTransitionCoordinator
+    private lateinit var protectedNoteUseCases: ProtectedNoteUseCasesImpl
     private val activeJobs = mutableListOf<Job>()
     private val createdProviderUris = mutableListOf<Uri>()
     private var currentTime = 20_000L
@@ -100,16 +105,18 @@ class ProtectedAttachmentTransitionInstrumentedTest {
         sessionManager = createUnlockedSessionManager()
         storage = PrivateAttachmentStorage(rootDir = testRootDir)
         cryptoService = IsolatedAliasKeystoreAttachmentCryptoService(TEST_KEY_ALIAS)
+        noteCryptoService = IsolatedAliasKeystoreNoteCryptoService(TEST_KEY_ALIAS)
         val inputSource = ContentResolverInputSource(
             contentResolver = context.contentResolver,
             streamReader = PickedInputStreamReader()
         )
         val keyedMutex = KeyedMutex<UUID>()
+        val txRunner = RoomTransactionRunner(db)
         repository = RoomAttachmentRepository(
             noteDao = db.noteDao(),
             attachmentDao = db.attachmentDao(),
             sessionManager = sessionManager,
-            transactionRunner = RoomTransactionRunner(db),
+            transactionRunner = txRunner,
             inputSource = inputSource,
             storage = storage,
             keyedMutex = keyedMutex,
@@ -122,6 +129,24 @@ class ProtectedAttachmentTransitionInstrumentedTest {
             storage = storage,
             attachmentCryptoService = cryptoService,
             keyedMutex = keyedMutex
+        )
+        val bodyCommitter = NoteBodyCommitter(
+            noteDao = db.noteDao(),
+            noteCryptoService = noteCryptoService,
+            transactionRunner = txRunner,
+            keyedMutex = keyedMutex,
+            clock = { ++currentTime }
+        )
+        protectedNoteUseCases = ProtectedNoteUseCasesImpl(
+            noteDao = db.noteDao(),
+            categoryDao = db.categoryDao(),
+            noteCryptoService = noteCryptoService,
+            sessionManager = sessionManager,
+            transactionRunner = txRunner,
+            bodyCommitter = bodyCommitter,
+            fileTransitionCoordinator = coordinator,
+            keyedMutex = keyedMutex,
+            clock = { ++currentTime }
         )
     }
 
@@ -392,6 +417,145 @@ class ProtectedAttachmentTransitionInstrumentedTest {
         assertArrayEquals(data2, storage.resolveAttachmentFile(plain2).readBytes())
     }
 
+    @Test
+    fun protectedNoteUseCasesSetProtectionCoordinatesBodyAndAttachmentsEndToEnd() = runBlocking {
+        val noteRepository = RoomNoteRepository(
+            noteDao = db.noteDao(),
+            categoryDao = db.categoryDao(),
+            transactionRunner = RoomTransactionRunner(db),
+            clock = { ++currentTime }
+        )
+        val secretMarkdown = "Note body with multi-frame attachments \uD83D\uDD10"
+        val noteId = (noteRepository.createOrdinary(
+            CreateNoteInput(title = "COW Target", markdown = secretMarkdown, isFavorite = true)
+        ) as AppResult.Success).value
+        val otherNoteId = (noteRepository.createOrdinary(
+            CreateNoteInput(title = "Other Note", markdown = "Other body")
+        ) as AppResult.Success).value
+
+        val data1 = "Small attachment".toByteArray(Charsets.UTF_8)
+        val data2 = ByteArray(1_100_000) { (it % 197).toByte() }
+        val otherData = "Keep untouched".toByteArray(Charsets.UTF_8)
+        val uri1 = buildProviderUri(path = "file/uc1_${UUID.randomUUID()}.txt", displayName = "one.txt")
+        val uri2 = buildProviderUri(path = "file/uc2_${UUID.randomUUID()}.bin", displayName = "two.bin")
+        val otherUri = buildProviderUri(path = "file/uc3_${UUID.randomUUID()}.txt", displayName = "other.txt")
+        createdProviderUris += listOf(uri1, uri2, otherUri)
+        context.contentResolver.openOutputStream(uri1, "w")!!.use { it.write(data1) }
+        context.contentResolver.openOutputStream(uri2, "w")!!.use { it.write(data2) }
+        context.contentResolver.openOutputStream(otherUri, "w")!!.use { it.write(otherData) }
+
+        val attId1 = (repository.attach(noteId, uri1, "one.txt", "text/plain") as AppResult.Success).value
+        val attId2 = (repository.attach(noteId, uri2, "two.bin", "application/octet-stream") as AppResult.Success).value
+        val otherAttId = (repository.attach(otherNoteId, otherUri, "other.txt", "text/plain") as AppResult.Success).value
+        val old1 = db.attachmentDao().getById(attId1)!!.storageName
+        val old2 = db.attachmentDao().getById(attId2)!!.storageName
+        val otherStorageName = db.attachmentDao().getById(otherAttId)!!.storageName
+        val revBeforeProtect = db.noteDao().getById(noteId)!!.revision
+
+        // 1) ordinary -> protected via ProtectedNoteUseCases.setProtection
+        assertEquals(AppResult.Success(Unit), protectedNoteUseCases.setProtection(noteId, enable = true))
+        val protNote = db.noteDao().getById(noteId)!!
+        assertTrue(protNote.isProtected)
+        assertNull(protNote.plainContent)
+        assertNotNull(protNote.encryptedContent)
+        assertEquals(revBeforeProtect + 1L, protNote.revision)
+
+        val protAtt1 = db.attachmentDao().getById(attId1)!!
+        val protAtt2 = db.attachmentDao().getById(attId2)!!
+        assertTrue(protAtt1.isEncrypted)
+        assertTrue(protAtt2.isEncrypted)
+        assertNotEquals(old1, protAtt1.storageName)
+        assertNotEquals(old2, protAtt2.storageName)
+        assertFalse(storage.attachmentFileExists(old1))
+        assertFalse(storage.attachmentFileExists(old2))
+        assertTrue(storage.attachmentFileExists(protAtt1.storageName))
+        assertTrue(storage.attachmentFileExists(protAtt2.storageName))
+        assertTrue(storage.attachmentFileExists(otherStorageName))
+        assertTrue(storage.stagingDir.listFiles().orEmpty().isEmpty())
+
+        // Open and keep active lease
+        val openToken = (sessionManager.reauthenticateWithPin(
+            noteId,
+            ProtectedAction.OPEN,
+            TEST_PIN
+        ) as ProtectedAccessResult.Granted).token
+        val opened = (protectedNoteUseCases.open(noteId, openToken) as AppResult.Success).value
+        assertEquals(secretMarkdown, opened.snapshot.markdown)
+        assertTrue(sessionManager.isEditLeaseValid(opened.lease, noteId))
+
+        // Session locked before commit / invalid token -> ACCESS_DENIED, last committed files intact
+        val unprotectBeforeLockToken = (sessionManager.reauthenticateWithPin(
+            noteId,
+            ProtectedAction.DISABLE_PROTECTION,
+            TEST_PIN
+        ) as ProtectedAccessResult.Granted).token
+        sessionManager.lock()
+        assertEquals(
+            AppResult.Failure(AppFailure.ACCESS_DENIED),
+            protectedNoteUseCases.setProtection(noteId, enable = false, grant = unprotectBeforeLockToken)
+        )
+        assertTrue(db.noteDao().getById(noteId)!!.isProtected)
+        assertTrue(storage.attachmentFileExists(protAtt1.storageName))
+        assertTrue(storage.attachmentFileExists(protAtt2.storageName))
+
+        // Re-unlock: KEY_MISSING fails safely without deleting ciphertext
+        assertTrue(sessionManager.unlockWithPin(TEST_PIN) is SessionUnlockResult.Unlocked)
+        deleteTestAliasIfPresent()
+        val keyMissingToken = (sessionManager.reauthenticateWithPin(
+            noteId,
+            ProtectedAction.DISABLE_PROTECTION,
+            TEST_PIN
+        ) as ProtectedAccessResult.Granted).token
+        assertEquals(
+            AppResult.Failure(AppFailure.KEY_MISSING),
+            protectedNoteUseCases.setProtection(noteId, enable = false, grant = keyMissingToken)
+        )
+        assertTrue(db.noteDao().getById(noteId)!!.isProtected)
+        assertTrue(storage.attachmentFileExists(protAtt1.storageName))
+        assertTrue(storage.attachmentFileExists(protAtt2.storageName))
+
+        // Re-generate key and create a fresh protected note to test protected -> ordinary end-to-end
+        generateTestKeystoreKey()
+        val protNoteId = (protectedNoteUseCases.createProtected(
+            CreateNoteInput(title = "Protected COW", markdown = secretMarkdown)
+        ) as AppResult.Success).value
+        val protLease = issueLease(protNoteId)
+        val pAttId1 = (repository.attach(protNoteId, uri1, "one.txt", "text/plain", protLease) as AppResult.Success).value
+        val pAttId2 = (repository.attach(protNoteId, uri2, "two.bin", "application/octet-stream", protLease) as AppResult.Success).value
+        val pOld1 = db.attachmentDao().getById(pAttId1)!!.storageName
+        val pOld2 = db.attachmentDao().getById(pAttId2)!!.storageName
+        val revBeforeUnprotect = db.noteDao().getById(protNoteId)!!.revision
+
+        val disableToken = (sessionManager.reauthenticateWithPin(
+            protNoteId,
+            ProtectedAction.DISABLE_PROTECTION,
+            TEST_PIN
+        ) as ProtectedAccessResult.Granted).token
+        assertEquals(
+            AppResult.Success(Unit),
+            protectedNoteUseCases.setProtection(protNoteId, enable = false, grant = disableToken)
+        )
+        assertFalse(sessionManager.isEditLeaseValid(protLease, protNoteId))
+
+        val plainNote = db.noteDao().getById(protNoteId)!!
+        assertFalse(plainNote.isProtected)
+        assertEquals(secretMarkdown, plainNote.plainContent)
+        assertNull(plainNote.encryptedContent)
+        assertEquals(revBeforeUnprotect + 1L, plainNote.revision)
+
+        val plainAtt1 = db.attachmentDao().getById(pAttId1)!!
+        val plainAtt2 = db.attachmentDao().getById(pAttId2)!!
+        assertFalse(plainAtt1.isEncrypted)
+        assertFalse(plainAtt2.isEncrypted)
+        assertFalse(storage.attachmentFileExists(pOld1))
+        assertFalse(storage.attachmentFileExists(pOld2))
+        assertArrayEquals(data1, storage.resolveAttachmentFile(plainAtt1.storageName).readBytes())
+        assertArrayEquals(data2, storage.resolveAttachmentFile(plainAtt2.storageName).readBytes())
+        assertTrue(storage.attachmentFileExists(otherStorageName))
+        assertArrayEquals(otherData, storage.resolveAttachmentFile(otherStorageName).readBytes())
+        assertTrue(storage.stagingDir.listFiles().orEmpty().isEmpty())
+    }
+
     private suspend fun createUnlockedSessionManager(): SessionManager {
         val dsFile = File(testRootDir, "vault_${UUID.randomUUID()}.preferences_pb")
         val job = SupervisorJob()
@@ -493,6 +657,81 @@ class ProtectedAttachmentTransitionInstrumentedTest {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         if (keyStore.containsAlias(TEST_KEY_ALIAS)) {
             keyStore.deleteEntry(TEST_KEY_ALIAS)
+        }
+    }
+
+    private class IsolatedAliasKeystoreNoteCryptoService(
+        private val alias: String
+    ) : NoteCryptoService {
+
+        override fun encrypt(plaintext: ByteArray, context: NoteCryptoContext): CryptoResult<ByteArray> {
+            val key = findKey() ?: return CryptoResult.Err(CryptoError.KEY_MISSING)
+            val aad = buildAad(context.noteId)
+            return try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                cipher.updateAAD(aad)
+                val iv = cipher.iv
+                val ciphertextAndTag = cipher.doFinal(plaintext)
+                val envelope = ByteArray(6 + 12 + ciphertextAndTag.size)
+                MAGIC.copyInto(envelope, 0)
+                envelope[4] = 1
+                envelope[5] = 1
+                iv.copyInto(envelope, 6)
+                ciphertextAndTag.copyInto(envelope, 18)
+                CryptoResult.Ok(envelope)
+            } catch (_: Exception) {
+                CryptoResult.Err(CryptoError.INTERNAL_ERROR)
+            } finally {
+                aad.fill(0)
+            }
+        }
+
+        override fun decrypt(encryptedEnvelope: ByteArray, context: NoteCryptoContext): CryptoResult<ByteArray> {
+            if (encryptedEnvelope.size < 34 || !encryptedEnvelope.copyOfRange(0, 4).contentEquals(MAGIC)) {
+                return CryptoResult.Err(CryptoError.INVALID_PAYLOAD)
+            }
+            if (encryptedEnvelope[4].toInt() != 1 || encryptedEnvelope[5].toInt() != 1) {
+                return CryptoResult.Err(CryptoError.UNSUPPORTED_VERSION)
+            }
+            val key = findKey() ?: return CryptoResult.Err(CryptoError.KEY_MISSING)
+            val iv = encryptedEnvelope.copyOfRange(6, 18)
+            val ciphertextAndTag = encryptedEnvelope.copyOfRange(18, encryptedEnvelope.size)
+            val aad = buildAad(context.noteId)
+            return try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                cipher.updateAAD(aad)
+                CryptoResult.Ok(cipher.doFinal(ciphertextAndTag))
+            } catch (_: AEADBadTagException) {
+                CryptoResult.Err(CryptoError.INTEGRITY_CHECK_FAILED)
+            } catch (_: Exception) {
+                CryptoResult.Err(CryptoError.INTERNAL_ERROR)
+            } finally {
+                aad.fill(0)
+            }
+        }
+
+        private fun findKey(): SecretKey? {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (!keyStore.containsAlias(alias)) return null
+            return keyStore.getKey(alias, null) as? SecretKey
+        }
+
+        private fun buildAad(noteId: UUID): ByteArray {
+            val aad = ByteArray(32)
+            "SN-NOTE-v1".toByteArray(Charsets.US_ASCII).copyInto(aad, 0)
+            MAGIC.copyInto(aad, 10)
+            aad[14] = 1
+            aad[15] = 1
+            ByteBuffer.wrap(aad, 16, 16)
+                .putLong(noteId.mostSignificantBits)
+                .putLong(noteId.leastSignificantBits)
+            return aad
+        }
+
+        private companion object {
+            val MAGIC = byteArrayOf(0x53, 0x4E, 0x4E, 0x42)
         }
     }
 
