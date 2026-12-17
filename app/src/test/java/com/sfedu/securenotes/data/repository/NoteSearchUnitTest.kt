@@ -1,5 +1,23 @@
 package com.sfedu.securenotes.data.repository
 
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import com.sfedu.securenotes.core.auth.AccessGateImpl
+import com.sfedu.securenotes.core.auth.MonotonicClock
+import com.sfedu.securenotes.core.auth.PinVerifier
+import com.sfedu.securenotes.core.auth.ReauthOutcome
+import com.sfedu.securenotes.core.auth.SessionManager
+import com.sfedu.securenotes.core.auth.SessionState
+import com.sfedu.securenotes.core.auth.SessionUnlockResult
+import com.sfedu.securenotes.core.auth.VaultStateRepository
+import com.sfedu.securenotes.core.auth.VaultStorageResult
+import com.sfedu.securenotes.core.files.FileTransitionCoordinator
+import com.sfedu.securenotes.core.files.StagedFileSet
+import com.sfedu.securenotes.crypto.api.CryptoError
+import com.sfedu.securenotes.crypto.api.CryptoResult
+import com.sfedu.securenotes.crypto.api.NoteCryptoContext
+import com.sfedu.securenotes.crypto.api.NoteCryptoService
 import com.sfedu.securenotes.data.local.CategoryDao
 import com.sfedu.securenotes.data.local.CategoryEntity
 import com.sfedu.securenotes.data.local.MAX_SQLITE_LIKE_PATTERN_BYTES
@@ -11,47 +29,78 @@ import com.sfedu.securenotes.data.local.OrdinaryNoteBody
 import com.sfedu.securenotes.data.local.escapeLikePattern
 import com.sfedu.securenotes.data.local.matchesQuery
 import com.sfedu.securenotes.data.local.shouldUseSqliteLike
+import com.sfedu.securenotes.domain.auth.ProtectedAccessResult
+import com.sfedu.securenotes.domain.auth.ProtectedAction
+import com.sfedu.securenotes.domain.model.AppFailure
+import com.sfedu.securenotes.domain.model.AppResult
+import com.sfedu.securenotes.domain.model.CreateNoteInput
 import com.sfedu.securenotes.domain.model.NoteFilter
 import com.sfedu.securenotes.domain.model.NoteSortField
 import com.sfedu.securenotes.domain.model.NoteSortOrder
 import com.sfedu.securenotes.domain.model.NoteSummary
 import com.sfedu.securenotes.domain.model.SortDirection
 import com.sfedu.securenotes.domain.usecase.OrdinaryNoteUseCases
+import com.sfedu.securenotes.domain.usecase.ProtectedOpened
 import com.sfedu.securenotes.domain.usecase.SearchNotesUseCase
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.nio.ByteBuffer
+import java.security.SecureRandom
 import java.util.UUID
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class NoteSearchUnitTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private lateinit var noteDao: FakeSearchNoteDao
     private lateinit var categoryDao: FakeSearchCategoryDao
     private lateinit var repository: RoomNoteRepository
     private lateinit var searchNotesUseCase: SearchNotesUseCase
     private lateinit var ordinaryNoteUseCases: OrdinaryNoteUseCases
+    private lateinit var transactionRunner: TransactionRunner
+    private var wallClock = 1_000L
 
     @Before
     fun setUp() {
+        wallClock = 1_000L
         noteDao = FakeSearchNoteDao()
         categoryDao = FakeSearchCategoryDao()
         val mutex = Mutex()
+        transactionRunner = object : TransactionRunner {
+            override suspend fun <T> runInTransaction(block: suspend () -> T): T =
+                mutex.withLock { block() }
+        }
         repository = RoomNoteRepository(
             noteDao = noteDao,
             categoryDao = categoryDao,
-            transactionRunner = object : TransactionRunner {
-                override suspend fun <T> runInTransaction(block: suspend () -> T): T =
-                    mutex.withLock { block() }
-            }
+            transactionRunner = transactionRunner,
+            clock = { ++wallClock }
         )
         searchNotesUseCase = SearchNotesUseCase(repository)
         ordinaryNoteUseCases = OrdinaryNoteUseCases(
@@ -321,6 +370,366 @@ class NoteSearchUnitTest {
         )
     }
 
+    @Test
+    fun protectedNoteTitleMatchesWhileOriginalMarkdownAndEncryptedEnvelopeAreNeverMatched() = runBlocking {
+        val harness = createProtectedSearchHarness()
+        try {
+            assertTrue(harness.sessionManager.unlockWithPin(TEST_PIN) is SessionUnlockResult.Unlocked)
+
+            val ordinaryId = (ordinaryNoteUseCases.create(
+                CreateNoteInput(
+                    title = "Ordinary Log",
+                    markdown = "OrdinaryBodyOnly 100%_\\ Запрос"
+                )
+            ) as AppResult.Success).value
+
+            val protectedTitle = "Protected VaultTitle 100%_\\ Кириллица"
+            val protectedMarkdown = "HiddenMarkdownSecret КириллическийСекретТела body_only_100%_\\   triple"
+            val protectedId = (harness.protectedUseCases.createProtected(
+                CreateNoteInput(
+                    title = protectedTitle,
+                    markdown = protectedMarkdown,
+                    isFavorite = true
+                )
+            ) as AppResult.Success).value
+
+            // Protected note with literal ASCII sequence inside raw envelope bytes must also never match.
+            val rawEnvelopeNoteId = UUID.randomUUID()
+            noteDao.insert(
+                protectedNote(
+                    id = rawEnvelopeNoteId,
+                    title = "Opaque Envelope Note",
+                    encryptedContent = "SNNB_RawEnvelopePayloadMarker_100%".toByteArray(Charsets.UTF_8),
+                    updatedAt = 999L
+                )
+            )
+
+            val storedProtected = noteDao.getById(protectedId)!!
+            assertTrue(storedProtected.isProtected)
+            assertNull(storedProtected.plainContent)
+            val envelope = storedProtected.encryptedContent
+            assertNotNull(envelope)
+            assertArrayEquals(byteArrayOf(0x53, 0x4E, 0x4E, 0x42, 1, 1), envelope!!.copyOfRange(0, 6))
+
+            // Protected title matches across ASCII, Cyrillic, and LIKE special chars
+            assertEquals(listOf(protectedId), searchNotesUseCase("VaultTitle").first().map { it.id })
+            assertEquals(listOf(protectedId), searchNotesUseCase("кириллица").first().map { it.id })
+            assertEquals(listOf(protectedId, ordinaryId), searchNotesUseCase("100%_\\").first().map { it.id })
+
+            // Original protected markdown never matches
+            assertTrue(searchNotesUseCase("HiddenMarkdownSecret").first().isEmpty())
+            assertTrue(searchNotesUseCase("кириллическийсекреттела").first().isEmpty())
+            assertTrue(searchNotesUseCase("body_only_100%_\\").first().isEmpty())
+            assertTrue(searchNotesUseCase("   ").first().isEmpty())
+
+            // Encrypted envelope header / payload bytes never match
+            assertTrue(searchNotesUseCase("SNNB").first().isEmpty())
+            assertTrue(searchNotesUseCase("RawEnvelopePayloadMarker").first().isEmpty())
+
+            // NoteSummary & NoteMetadata/NoteSearchCandidate never expose body contents in toString
+            val summary = searchNotesUseCase("VaultTitle").first().single()
+            assertFalse(summary.toString().contains("HiddenMarkdownSecret"))
+            assertFalse(noteDao.getSearchCandidates().first { it.id == protectedId }.toString().contains("VaultTitle"))
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun searchNeverCallsCryptoDecryptEncryptOrReauthInUnlockedOpenedOrLockedSessions() = runBlocking {
+        val harness = createProtectedSearchHarness()
+        try {
+            assertTrue(harness.sessionManager.unlockWithPin(TEST_PIN) is SessionUnlockResult.Unlocked)
+
+            val ordinaryId = (ordinaryNoteUseCases.create(
+                CreateNoteInput(
+                    title = "Public Note",
+                    markdown = "PublicBodyToken КириллицаПубличная 100%_\\"
+                )
+            ) as AppResult.Success).value
+
+            val protectedId = (harness.protectedUseCases.createProtected(
+                CreateNoteInput(
+                    title = "VaultTitleToken КириллицаЗаголовок \\%_",
+                    markdown = "ConfidentialBodyToken КириллицаСекретТела   triple_secret"
+                )
+            ) as AppResult.Success).value
+
+            // Explicitly open the protected note once so an active ProtectedEditLease exists in SessionManager.
+            val openToken = (harness.sessionManager.reauthenticateWithPin(
+                noteId = protectedId,
+                action = ProtectedAction.OPEN,
+                pin = TEST_PIN
+            ) as ProtectedAccessResult.Granted).token
+            val opened = (harness.protectedUseCases.open(protectedId, openToken) as AppResult.Success<ProtectedOpened>).value
+            assertTrue(harness.sessionManager.isEditLeaseValid(opened.lease, protectedId))
+            assertEquals(1, harness.cryptoSpy.encryptCalls)
+            assertEquals(1, harness.cryptoSpy.decryptCalls)
+
+            val longQuery = "q".repeat(45_000)
+            val queries = listOf(
+                "",
+                "   ",
+                "VaultTitleToken",
+                "ConfidentialBodyToken",
+                "PublicBodyToken",
+                "SNNB",
+                "кириллицазаголовок",
+                "кириллицасекреттела",
+                "%",
+                "_",
+                "\\",
+                "\\%_",
+                longQuery
+            )
+
+            // Phase 1: UNLOCKED with an active ProtectedEditLease
+            harness.resetCounters()
+            val unlockedEpoch = harness.sessionManager.currentEpoch
+            for (query in queries) {
+                val viaUseCase = searchNotesUseCase(query).first()
+                val viaRepo = repository.search(query).first()
+                assertEquals(viaUseCase, viaRepo)
+                assertFalse(viaUseCase.any { it.id == protectedId && query == "ConfidentialBodyToken" })
+                assertFalse(viaUseCase.any { it.id == protectedId && query == "кириллицасекреттела" })
+            }
+            assertEquals(
+                listOf(protectedId),
+                searchNotesUseCase(
+                    query = "VaultTitleToken",
+                    filter = NoteFilter(),
+                    sortOrder = NoteSortOrder(NoteSortField.TITLE, SortDirection.ASCENDING)
+                ).first().map { it.id }
+            )
+            assertEquals(listOf(ordinaryId), noteDao.search("PublicBodyToken").map { it.id })
+            assertTrue(noteDao.search("ConfidentialBodyToken").isEmpty())
+
+            assertEquals(0, harness.cryptoSpy.decryptCalls)
+            assertEquals(0, harness.cryptoSpy.encryptCalls)
+            assertEquals(0, harness.dataStoreSpy.readCount)
+            assertEquals(0, harness.sessionUuidCalls)
+            assertEquals(0, harness.reauthPromptCalls)
+            assertEquals(unlockedEpoch, harness.sessionManager.currentEpoch)
+            assertTrue(harness.sessionManager.isEditLeaseValid(opened.lease, protectedId))
+
+            // Phase 2: LOCKED session
+            harness.sessionManager.lock()
+            assertEquals(SessionState.LOCKED, harness.sessionManager.currentState)
+            val lockedEpoch = harness.sessionManager.currentEpoch
+            assertEquals(unlockedEpoch + 1L, lockedEpoch)
+
+            harness.resetCounters()
+            for (query in queries) {
+                val viaUseCase = searchNotesUseCase(query).first()
+                val viaRepo = repository.search(query).first()
+                assertEquals(viaUseCase, viaRepo)
+            }
+            assertEquals(0, harness.cryptoSpy.decryptCalls)
+            assertEquals(0, harness.cryptoSpy.encryptCalls)
+            assertEquals(0, harness.dataStoreSpy.readCount)
+            assertEquals(0, harness.sessionUuidCalls)
+            assertEquals(0, harness.reauthPromptCalls)
+            assertEquals(SessionState.LOCKED, harness.sessionManager.currentState)
+            assertEquals(lockedEpoch, harness.sessionManager.currentEpoch)
+        } finally {
+            harness.close()
+        }
+    }
+
+    private suspend fun createProtectedSearchHarness(): ProtectedSearchHarness {
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rawDataStore = PreferenceDataStoreFactory.create(
+            scope = dsScope,
+            produceFile = { tempFolder.newFile("search_vault_${UUID.randomUUID()}.preferences_pb") }
+        )
+        val dataStoreSpy = SpyDataStore(rawDataStore)
+        val vaultRepo = VaultStateRepository(dataStoreSpy)
+        val pinVerifier = PinVerifier(iterations = 1_000)
+        val record = pinVerifier.createVerifier(TEST_PIN)
+        assertTrue(vaultRepo.beginProvisioning(record) is VaultStorageResult.Ok)
+        assertTrue(vaultRepo.markReady() is VaultStorageResult.Ok)
+
+        var uuidCalls = 0
+        val sessionManager = SessionManager(
+            pinVerifier = pinVerifier,
+            vaultStateRepository = vaultRepo,
+            monotonicClock = MonotonicClock { 1_000L },
+            uuidGenerator = {
+                uuidCalls++
+                UUID.randomUUID()
+            }
+        )
+        var promptCalls = 0
+        AccessGateImpl(
+            sessionManager = sessionManager,
+            reauthPrompt = { _, _ ->
+                promptCalls++
+                ReauthOutcome.Denied
+            }
+        )
+
+        val cryptoSpy = SpyAesGcmNoteCryptoService()
+        val keyedMutex = KeyedMutex<UUID>()
+        val committer = NoteBodyCommitter(
+            noteDao = noteDao,
+            noteCryptoService = cryptoSpy,
+            transactionRunner = transactionRunner,
+            keyedMutex = keyedMutex,
+            clock = { ++wallClock },
+            ioDispatcher = Dispatchers.IO
+        )
+        val noOpTransitions = object : FileTransitionCoordinator {
+            override suspend fun stageChangeProtection(
+                noteId: UUID,
+                targetProtected: Boolean,
+                expectedRevision: Long
+            ): AppResult<StagedFileSet> = AppResult.Failure(AppFailure.INTERNAL_ERROR)
+
+            override suspend fun promoteNewFiles(staged: StagedFileSet): AppResult<Unit> =
+                AppResult.Success(Unit)
+
+            override suspend fun abortBeforeCommit(staged: StagedFileSet) = Unit
+            override suspend fun cleanupAfterCommit(staged: StagedFileSet) = Unit
+        }
+        val protectedUseCases = ProtectedNoteUseCasesImpl(
+            noteDao = noteDao,
+            categoryDao = categoryDao,
+            noteCryptoService = cryptoSpy,
+            sessionManager = sessionManager,
+            transactionRunner = transactionRunner,
+            bodyCommitter = committer,
+            fileTransitionCoordinator = noOpTransitions,
+            keyedMutex = keyedMutex,
+            clock = { ++wallClock },
+            ioDispatcher = Dispatchers.IO
+        )
+
+        return ProtectedSearchHarness(
+            dsScope = dsScope,
+            dataStoreSpy = dataStoreSpy,
+            sessionManager = sessionManager,
+            cryptoSpy = cryptoSpy,
+            protectedUseCases = protectedUseCases,
+            readSessionUuidCalls = { uuidCalls },
+            resetSessionUuidCalls = { uuidCalls = 0 },
+            readReauthPromptCalls = { promptCalls },
+            resetReauthPromptCalls = { promptCalls = 0 }
+        )
+    }
+
+    private class ProtectedSearchHarness(
+        private val dsScope: CoroutineScope,
+        val dataStoreSpy: SpyDataStore,
+        val sessionManager: SessionManager,
+        val cryptoSpy: SpyAesGcmNoteCryptoService,
+        val protectedUseCases: ProtectedNoteUseCasesImpl,
+        private val readSessionUuidCalls: () -> Int,
+        private val resetSessionUuidCalls: () -> Unit,
+        private val readReauthPromptCalls: () -> Int,
+        private val resetReauthPromptCalls: () -> Unit
+    ) {
+        val sessionUuidCalls: Int
+            get() = readSessionUuidCalls()
+
+        val reauthPromptCalls: Int
+            get() = readReauthPromptCalls()
+
+        fun resetCounters() {
+            cryptoSpy.resetCounts()
+            dataStoreSpy.readCount = 0
+            resetSessionUuidCalls()
+            resetReauthPromptCalls()
+        }
+
+        fun close() {
+            dsScope.cancel()
+        }
+    }
+
+    private class SpyDataStore(
+        private val delegate: DataStore<Preferences>
+    ) : DataStore<Preferences> {
+        var readCount = 0
+
+        override val data: Flow<Preferences>
+            get() = delegate.data.onStart { readCount++ }
+
+        override suspend fun updateData(
+            transform: suspend (t: Preferences) -> Preferences
+        ): Preferences = delegate.updateData(transform)
+    }
+
+    private class SpyAesGcmNoteCryptoService : NoteCryptoService {
+        private val key: SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        private val random = SecureRandom()
+        var encryptCalls = 0
+            private set
+        var decryptCalls = 0
+            private set
+
+        fun resetCounts() {
+            encryptCalls = 0
+            decryptCalls = 0
+        }
+
+        override fun encrypt(plaintext: ByteArray, context: NoteCryptoContext): CryptoResult<ByteArray> {
+            encryptCalls++
+            val iv = ByteArray(12).also { random.nextBytes(it) }
+            val aad = buildAad(context.noteId)
+            return try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+                cipher.updateAAD(aad)
+                val ciphertextAndTag = cipher.doFinal(plaintext)
+                val envelope = ByteArray(6 + 12 + ciphertextAndTag.size)
+                MAGIC.copyInto(envelope, 0)
+                envelope[4] = 1
+                envelope[5] = 1
+                iv.copyInto(envelope, 6)
+                ciphertextAndTag.copyInto(envelope, 18)
+                CryptoResult.Ok(envelope)
+            } finally {
+                aad.fill(0)
+            }
+        }
+
+        override fun decrypt(encryptedEnvelope: ByteArray, context: NoteCryptoContext): CryptoResult<ByteArray> {
+            decryptCalls++
+            if (encryptedEnvelope.size < 34 || !encryptedEnvelope.copyOfRange(0, 4).contentEquals(MAGIC)) {
+                return CryptoResult.Err(CryptoError.INVALID_PAYLOAD)
+            }
+            val iv = encryptedEnvelope.copyOfRange(6, 18)
+            val ciphertextAndTag = encryptedEnvelope.copyOfRange(18, encryptedEnvelope.size)
+            val aad = buildAad(context.noteId)
+            return try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                cipher.updateAAD(aad)
+                CryptoResult.Ok(cipher.doFinal(ciphertextAndTag))
+            } catch (_: AEADBadTagException) {
+                CryptoResult.Err(CryptoError.INTEGRITY_CHECK_FAILED)
+            } finally {
+                aad.fill(0)
+            }
+        }
+
+        private fun buildAad(noteId: UUID): ByteArray {
+            val aad = ByteArray(32)
+            "SN-NOTE-v1".toByteArray(Charsets.US_ASCII).copyInto(aad, 0)
+            MAGIC.copyInto(aad, 10)
+            aad[14] = 1
+            aad[15] = 1
+            ByteBuffer.wrap(aad, 16, 16)
+                .putLong(noteId.mostSignificantBits)
+                .putLong(noteId.leastSignificantBits)
+            return aad
+        }
+
+        private companion object {
+            val MAGIC = byteArrayOf(0x53, 0x4E, 0x4E, 0x42)
+        }
+    }
+
     private fun ordinaryNote(
         id: UUID,
         title: String,
@@ -398,7 +807,7 @@ class NoteSearchUnitTest {
                 }
 
         override suspend fun insertNoteRow(note: NoteEntity) {
-            notes[note.id] = note
+            notes[note.id] = note.copy(encryptedContent = note.encryptedContent?.copyOf())
             state.value = notes.values.toList()
         }
 
@@ -416,8 +825,21 @@ class NoteSearchUnitTest {
         override fun observeFavoriteMetadataByCategory(categoryId: UUID): Flow<List<NoteMetadata>> =
             state.map { list -> sortedMetadata(list.filter { it.categoryId == categoryId && it.isFavorite }) }
 
-        override suspend fun getMetadataById(id: UUID): NoteMetadata? = null
-        override suspend fun getById(id: UUID): NoteEntity? = notes[id]
+        override suspend fun getMetadataById(id: UUID): NoteMetadata? =
+            notes[id]?.let {
+                NoteMetadata(
+                    id = it.id,
+                    title = it.title,
+                    isProtected = it.isProtected,
+                    isFavorite = it.isFavorite,
+                    categoryId = it.categoryId,
+                    updatedAt = it.updatedAt,
+                    revision = it.revision
+                )
+            }
+
+        override suspend fun getById(id: UUID): NoteEntity? =
+            notes[id]?.let { it.copy(encryptedContent = it.encryptedContent?.copyOf()) }
         override suspend fun getOrdinaryBody(id: UUID): OrdinaryNoteBody? = null
 
         override fun observeSearchByPattern(pattern: String): Flow<List<NoteMetadata>> {
@@ -528,5 +950,9 @@ class NoteSearchUnitTest {
             }
             return result.toString()
         }
+    }
+
+    private companion object {
+        const val TEST_PIN = "135790"
     }
 }
