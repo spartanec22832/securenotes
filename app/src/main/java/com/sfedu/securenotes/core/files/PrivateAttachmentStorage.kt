@@ -1,6 +1,9 @@
 package com.sfedu.securenotes.core.files
 
 import android.net.Uri
+import com.sfedu.securenotes.crypto.api.CryptoResult
+import com.sfedu.securenotes.crypto.api.FileCryptoReceipt
+import com.sfedu.securenotes.data.repository.toAppFailure
 import com.sfedu.securenotes.domain.model.AppFailure
 import com.sfedu.securenotes.domain.model.AppResult
 import kotlinx.coroutines.CancellationException
@@ -105,6 +108,74 @@ internal class PrivateAttachmentStorage(
         maxBytes: Long = MAX_ATTACHMENT_SIZE_BYTES
     ): AppResult<StagedAttachmentFile> = stageInternal(maxBytes) { output, limit ->
         streamReader.copyTo(input, output, limit)
+    }
+
+    /**
+     * Prepares a fresh, non-existent random staging path in `staging/` for `:crypto`
+     * (`CREATE_NEW`), executes [cryptoBlock], enforces [maxBytes] on `originalSizeBytes`,
+     * and deletes the staging file on any error, limit violation, or cancellation.
+     */
+    suspend fun stageCryptoOperation(
+        excludingNames: Set<String> = emptySet(),
+        maxBytes: Long = MAX_ATTACHMENT_SIZE_BYTES,
+        cryptoBlock: suspend (stagingFile: File) -> CryptoResult<FileCryptoReceipt>
+    ): AppResult<StagedAttachmentFile> {
+        if (maxBytes !in 0L..MAX_ATTACHMENT_SIZE_BYTES) {
+            return AppResult.Failure(AppFailure.INVALID_INPUT)
+        }
+        return withContext(ioDispatcher) {
+            val (stagingName, stagingFile) = try {
+                ensureDirectoriesExist()
+                val name = allocateUniqueStagingName(excludingNames)
+                name to resolveStagingFile(name)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IllegalArgumentException) {
+                return@withContext AppResult.Failure(AppFailure.INVALID_INPUT)
+            } catch (_: IOException) {
+                return@withContext AppResult.Failure(AppFailure.STORAGE_FAILURE)
+            } catch (_: SecurityException) {
+                return@withContext AppResult.Failure(AppFailure.STORAGE_FAILURE)
+            }
+
+            var keepStaging = false
+            try {
+                when (val result = cryptoBlock(stagingFile)) {
+                    is CryptoResult.Err -> AppResult.Failure(result.code.toAppFailure())
+                    is CryptoResult.Ok -> {
+                        val size = result.value.originalSizeBytes
+                        when {
+                            size > maxBytes -> AppResult.Failure(AppFailure.FILE_TOO_LARGE)
+                            size < 0L -> AppResult.Failure(AppFailure.INTERNAL_ERROR)
+                            !Files.isRegularFile(stagingFile.toPath()) -> AppResult.Failure(AppFailure.STORAGE_FAILURE)
+                            else -> {
+                                keepStaging = true
+                                AppResult.Success(
+                                    StagedAttachmentFile(
+                                        stagingName = stagingName,
+                                        sizeBytes = size
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IOException) {
+                AppResult.Failure(AppFailure.STORAGE_FAILURE)
+            } catch (_: SecurityException) {
+                AppResult.Failure(AppFailure.STORAGE_FAILURE)
+            } catch (_: IllegalArgumentException) {
+                AppResult.Failure(AppFailure.INVALID_INPUT)
+            } catch (_: Exception) {
+                AppResult.Failure(AppFailure.INTERNAL_ERROR)
+            } finally {
+                if (!keepStaging) {
+                    runCatching { Files.deleteIfExists(stagingFile.toPath()) }
+                }
+            }
+        }
     }
 
     suspend fun promoteStagingFile(
@@ -413,6 +484,20 @@ internal class PrivateAttachmentStorage(
         }
         val second = storageNameGenerator()
         return if (second != excluding) second else UUID.randomUUID().toString()
+    }
+
+    private fun allocateUniqueStagingName(excludingNames: Set<String>): String {
+        repeat(8) { index ->
+            val candidate = if (index < 4) storageNameGenerator() else UUID.randomUUID().toString()
+            if (isValidStorageName(candidate) &&
+                candidate !in excludingNames &&
+                !Files.exists(resolveStagingFile(candidate).toPath()) &&
+                !Files.exists(resolveAttachmentFile(candidate).toPath())
+            ) {
+                return candidate
+            }
+        }
+        throw IOException("Unable to allocate unique staging name")
     }
 
     companion object {

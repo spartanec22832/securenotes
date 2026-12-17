@@ -8,6 +8,8 @@ import com.sfedu.securenotes.core.files.AttachmentStreamSource
 import com.sfedu.securenotes.core.files.MAX_ATTACHMENT_SIZE_BYTES
 import com.sfedu.securenotes.core.files.PrivateAttachmentStorage
 import com.sfedu.securenotes.core.files.ReconciliationReport
+import com.sfedu.securenotes.crypto.api.AttachmentCryptoContext
+import com.sfedu.securenotes.crypto.api.AttachmentCryptoService
 import com.sfedu.securenotes.data.local.AttachmentDao
 import com.sfedu.securenotes.data.local.AttachmentEntity
 import com.sfedu.securenotes.data.local.NoteDao
@@ -28,9 +30,10 @@ import java.util.UUID
 /**
  * Room- and private-storage-backed [AttachmentRepository].
  *
- * Streams untrusted picker inputs into private staging, promotes under a random `storageName`,
+ * Streams untrusted picker inputs into private staging (directly through [AttachmentCryptoService]
+ * without intermediate plaintext files for protected notes), promotes under a random `storageName`,
  * commits metadata alongside parent `Note.revision`/`updatedAt` in a single Room transaction,
- * and enforces [SessionManager] state and per-note serialization via [KeyedMutex].
+ * and enforces [SessionManager] state, [ProtectedEditLease], and per-note serialization via [KeyedMutex].
  */
 internal class RoomAttachmentRepository(
     private val noteDao: NoteDao,
@@ -40,6 +43,7 @@ internal class RoomAttachmentRepository(
     private val inputSource: AttachmentStreamSource,
     private val storage: PrivateAttachmentStorage,
     private val keyedMutex: KeyedMutex<UUID>,
+    private val attachmentCryptoService: AttachmentCryptoService,
     private val clock: () -> Long = System::currentTimeMillis,
     private val uuidGenerator: () -> UUID = UUID::randomUUID,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
@@ -85,8 +89,9 @@ internal class RoomAttachmentRepository(
                         is AppResult.Failure -> return@withActiveStorageOperation initialNoteResult
                     }
 
-                    if (note.isProtected) {
-                        return@withActiveStorageOperation authorizeProtectedAttachDenied(noteId, lease)
+                    val isProtected = note.isProtected
+                    if (!isOperationAuthorized(isProtected, noteId, lease, admittedEpoch)) {
+                        return@withActiveStorageOperation AppResult.Failure(AppFailure.ACCESS_DENIED)
                     }
 
                     val sanitized = AttachmentMetadataSanitizer.sanitize(
@@ -94,43 +99,93 @@ internal class RoomAttachmentRepository(
                         mimeType = mimeType
                     )
 
+                    val attachmentId = uuidGenerator()
                     val staged = when (
-                        val stageResult = storage.stageFromUri(
-                            inputSource = inputSource,
-                            inputUri = inputUri,
-                            maxBytes = MAX_ATTACHMENT_SIZE_BYTES
-                        )
+                        val stageResult = if (isProtected) {
+                            inputSource.withOpenInputStream(inputUri) { input ->
+                                storage.stageCryptoOperation { encryptedStagingFile ->
+                                    attachmentCryptoService.encrypt(
+                                        input = input,
+                                        encryptedStaging = encryptedStagingFile,
+                                        context = AttachmentCryptoContext(
+                                            noteId = noteId,
+                                            attachmentId = attachmentId
+                                        )
+                                    )
+                                }
+                            }
+                        } else {
+                            storage.stageFromUri(
+                                inputSource = inputSource,
+                                inputUri = inputUri,
+                                maxBytes = MAX_ATTACHMENT_SIZE_BYTES
+                            )
+                        }
                     ) {
                         is AppResult.Success -> stageResult.value
                         is AppResult.Failure -> return@withActiveStorageOperation stageResult
                     }
 
-                    if (sessionManager.tryAdmitUnlockedCommit(expectedEpoch = admittedEpoch) == null) {
-                        withContext(NonCancellable) {
-                            storage.deleteStagingFile(staged.stagingName)
+                    var promoted = false
+                    val storageName = try {
+                        if (!isOperationAuthorized(isProtected, noteId, lease, admittedEpoch)) {
+                            return@withActiveStorageOperation AppResult.Failure(AppFailure.ACCESS_DENIED)
                         }
-                        return@withActiveStorageOperation AppResult.Failure(AppFailure.ACCESS_DENIED)
-                    }
 
-                    val storageName = when (val promoteResult = storage.promoteStagingFile(staged.stagingName)) {
-                        is AppResult.Success -> promoteResult.value
-                        is AppResult.Failure -> return@withActiveStorageOperation promoteResult
+                        val prePromoteNoteResult = executeRepositoryCall {
+                            AppResult.Success(noteDao.getMetadataById(noteId))
+                        }
+                        val prePromoteNote = when (prePromoteNoteResult) {
+                            is AppResult.Success -> prePromoteNoteResult.value
+                                ?: return@withActiveStorageOperation AppResult.Failure(AppFailure.NOT_FOUND)
+                            is AppResult.Failure -> return@withActiveStorageOperation prePromoteNoteResult
+                        }
+                        if (prePromoteNote.isProtected != isProtected) {
+                            return@withActiveStorageOperation if (prePromoteNote.isProtected) {
+                                AppResult.Failure(AppFailure.ACCESS_DENIED)
+                            } else {
+                                AppResult.Failure(AppFailure.CONFLICT)
+                            }
+                        }
+                        if (prePromoteNote.revision != note.revision) {
+                            return@withActiveStorageOperation AppResult.Failure(AppFailure.CONFLICT)
+                        }
+
+                        when (val promoteResult = storage.promoteStagingFile(staged.stagingName)) {
+                            is AppResult.Success -> {
+                                promoted = true
+                                promoteResult.value
+                            }
+                            is AppResult.Failure -> return@withActiveStorageOperation promoteResult
+                        }
+                    } finally {
+                        if (!promoted) {
+                            withContext(NonCancellable) {
+                                storage.deleteStagingFile(staged.stagingName)
+                            }
+                        }
                     }
 
                     var committed = false
                     try {
                         val commitResult = executeRepositoryCall {
                             transactionRunner.runInTransaction {
-                                if (sessionManager.tryAdmitUnlockedCommit(expectedEpoch = admittedEpoch) == null) {
+                                if (!isOperationAuthorized(isProtected, noteId, lease, admittedEpoch)) {
                                     return@runInTransaction AppResult.Failure(AppFailure.ACCESS_DENIED)
                                 }
                                 val currentNote = noteDao.getMetadataById(noteId)
                                     ?: return@runInTransaction AppResult.Failure(AppFailure.NOT_FOUND)
-                                if (currentNote.isProtected) {
-                                    return@runInTransaction authorizeProtectedAttachDenied(noteId, lease)
+                                if (currentNote.isProtected != isProtected) {
+                                    return@runInTransaction if (currentNote.isProtected) {
+                                        AppResult.Failure(AppFailure.ACCESS_DENIED)
+                                    } else {
+                                        AppResult.Failure(AppFailure.CONFLICT)
+                                    }
+                                }
+                                if (currentNote.revision != note.revision) {
+                                    return@runInTransaction AppResult.Failure(AppFailure.CONFLICT)
                                 }
 
-                                val attachmentId = uuidGenerator()
                                 val now = clock()
                                 val entity = AttachmentEntity(
                                     id = attachmentId,
@@ -139,7 +194,7 @@ internal class RoomAttachmentRepository(
                                     mimeType = sanitized.mimeType,
                                     sizeBytes = staged.sizeBytes,
                                     storageName = storageName,
-                                    isEncrypted = false,
+                                    isEncrypted = isProtected,
                                     createdAt = now
                                 )
                                 val inserted = attachmentDao.insertAttachmentWithNoteRevision(
@@ -153,7 +208,9 @@ internal class RoomAttachmentRepository(
                                     resolveInsertFailure(
                                         noteId = noteId,
                                         expectedRevision = currentNote.revision,
-                                        lease = lease
+                                        expectedProtected = isProtected,
+                                        lease = lease,
+                                        admittedEpoch = admittedEpoch
                                     )
                                 }
                             }
@@ -200,16 +257,8 @@ internal class RoomAttachmentRepository(
                             val note = noteDao.getMetadataById(currentAttachment.noteId)
                                 ?: return@runInTransaction AppResult.Failure(AppFailure.NOT_FOUND)
 
-                            if (note.isProtected) {
-                                if (lease == null ||
-                                    sessionManager.tryAdmitProtectedLeaseCommit(lease, note.id) == null
-                                ) {
-                                    return@runInTransaction AppResult.Failure(AppFailure.ACCESS_DENIED)
-                                }
-                            } else {
-                                if (sessionManager.tryAdmitUnlockedCommit(expectedEpoch = admittedEpoch) == null) {
-                                    return@runInTransaction AppResult.Failure(AppFailure.ACCESS_DENIED)
-                                }
+                            if (!isOperationAuthorized(note.isProtected, note.id, lease, admittedEpoch)) {
+                                return@runInTransaction AppResult.Failure(AppFailure.ACCESS_DENIED)
                             }
 
                             if (currentAttachment.isEncrypted != note.isProtected) {
@@ -255,26 +304,31 @@ internal class RoomAttachmentRepository(
             }
         }
 
-    private fun authorizeProtectedAttachDenied(
+    private fun isOperationAuthorized(
+        isProtected: Boolean,
         noteId: UUID,
-        lease: ProtectedEditLease?
-    ): AppResult.Failure =
-        if (lease == null || sessionManager.tryAdmitProtectedLeaseCommit(lease, noteId) == null) {
-            AppResult.Failure(AppFailure.ACCESS_DENIED)
+        lease: ProtectedEditLease?,
+        admittedEpoch: Long
+    ): Boolean =
+        if (isProtected) {
+            lease != null && sessionManager.tryAdmitProtectedLeaseCommit(lease, noteId) == admittedEpoch
         } else {
-            // Encrypted attachment crypto (AttachmentCryptoService / SN-42) is not yet enabled.
-            AppResult.Failure(AppFailure.INTERNAL_ERROR)
+            sessionManager.tryAdmitUnlockedCommit(expectedEpoch = admittedEpoch) != null
         }
 
     private suspend fun resolveInsertFailure(
         noteId: UUID,
         expectedRevision: Long,
-        lease: ProtectedEditLease?
+        expectedProtected: Boolean,
+        lease: ProtectedEditLease?,
+        admittedEpoch: Long
     ): AppResult.Failure {
         val current = noteDao.getMetadataById(noteId)
             ?: return AppResult.Failure(AppFailure.NOT_FOUND)
         return when {
-            current.isProtected -> authorizeProtectedAttachDenied(noteId, lease)
+            !isOperationAuthorized(current.isProtected, noteId, lease, admittedEpoch) ->
+                AppResult.Failure(AppFailure.ACCESS_DENIED)
+            current.isProtected != expectedProtected -> AppResult.Failure(AppFailure.CONFLICT)
             current.revision != expectedRevision -> AppResult.Failure(AppFailure.CONFLICT)
             else -> AppResult.Failure(AppFailure.INTERNAL_ERROR)
         }
