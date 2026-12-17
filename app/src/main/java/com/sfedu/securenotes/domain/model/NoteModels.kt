@@ -35,6 +35,15 @@ data class CategorySummary(
     val name: String
 )
 
+data class AttachmentSummary(
+    val id: UUID,
+    val noteId: UUID,
+    val displayName: String,
+    val mimeType: String?,
+    val sizeBytes: Long,
+    val createdAt: Long
+)
+
 enum class NoteSortField {
     UPDATED_AT,
     TITLE,

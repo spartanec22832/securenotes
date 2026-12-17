@@ -12,6 +12,7 @@ import com.sfedu.securenotes.core.auth.vaultStateDataStore
 import com.sfedu.securenotes.core.database.AppDatabase
 import com.sfedu.securenotes.core.files.ContentResolverInputSource
 import com.sfedu.securenotes.core.files.PickedInputStreamReader
+import com.sfedu.securenotes.core.files.PrivateAttachmentStorage
 import com.sfedu.securenotes.core.session.BackgroundBodySaver
 import com.sfedu.securenotes.core.session.BackgroundBodySaverImpl
 import com.sfedu.securenotes.crypto.api.AttachmentCryptoService
@@ -22,10 +23,12 @@ import com.sfedu.securenotes.crypto.api.NoteCryptoService
 import com.sfedu.securenotes.data.repository.KeyedMutex
 import com.sfedu.securenotes.data.repository.NoteBodyCommitter
 import com.sfedu.securenotes.data.repository.ProtectedNoteUseCasesImpl
+import com.sfedu.securenotes.data.repository.RoomAttachmentRepository
 import com.sfedu.securenotes.data.repository.RoomCategoryRepository
 import com.sfedu.securenotes.data.repository.RoomNoteRepository
 import com.sfedu.securenotes.data.repository.RoomTransactionRunner
 import com.sfedu.securenotes.domain.auth.AccessGate
+import com.sfedu.securenotes.domain.repository.AttachmentRepository
 import com.sfedu.securenotes.domain.repository.CategoryRepository
 import com.sfedu.securenotes.domain.repository.NoteRepository
 import com.sfedu.securenotes.domain.usecase.CategoryUseCases
@@ -128,9 +131,28 @@ internal class AppContainer(context: Context) {
         )
     }
 
+    val privateAttachmentStorage: PrivateAttachmentStorage by lazy {
+        PrivateAttachmentStorage(rootDir = appContext.filesDir)
+    }
+
     private val noteMutationLock: KeyedMutex<UUID> by lazy {
         KeyedMutex()
     }
+
+    private val roomAttachmentRepository: RoomAttachmentRepository by lazy {
+        RoomAttachmentRepository(
+            noteDao = database.noteDao(),
+            attachmentDao = database.attachmentDao(),
+            sessionManager = sessionManager,
+            transactionRunner = transactionRunner,
+            inputSource = contentResolverInputSource,
+            storage = privateAttachmentStorage,
+            keyedMutex = noteMutationLock
+        )
+    }
+
+    val attachmentRepository: AttachmentRepository
+        get() = roomAttachmentRepository
 
     private val noteBodyCommitter: NoteBodyCommitter by lazy {
         NoteBodyCommitter(
