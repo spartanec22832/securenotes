@@ -18,6 +18,14 @@ internal data class PickedAttachmentPayload(
     val sizeBytes: Long
 )
 
+internal fun interface AttachmentStreamSource {
+    suspend fun copyTo(
+        uri: Uri,
+        output: OutputStream,
+        maxBytes: Long
+    ): AppResult<Long>
+}
+
 /**
  * Reads `content://` picker URIs via [ContentResolver] on [ioDispatcher], sanitizing untrusted
  * metadata and enforcing [MAX_ATTACHMENT_SIZE_BYTES] on actually read stream bytes.
@@ -26,7 +34,7 @@ internal class ContentResolverInputSource(
     private val contentResolver: ContentResolver,
     private val streamReader: PickedInputStreamReader,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
-) {
+) : AttachmentStreamSource {
     suspend fun readMetadata(uri: Uri): AppResult<PickedAttachmentMetadata> {
         if (!isSupportedContentUri(uri)) {
             return AppResult.Failure(AppFailure.INVALID_INPUT)
@@ -110,13 +118,18 @@ internal class ContentResolverInputSource(
         }
     }
 
-    suspend fun copyTo(
+    override suspend fun copyTo(
         uri: Uri,
         output: OutputStream,
-        maxBytes: Long = MAX_ATTACHMENT_SIZE_BYTES
+        maxBytes: Long
     ): AppResult<Long> = read(uri, maxBytes) { buffer, bytesRead ->
         output.write(buffer, 0, bytesRead)
     }
+
+    suspend fun copyTo(
+        uri: Uri,
+        output: OutputStream
+    ): AppResult<Long> = copyTo(uri, output, MAX_ATTACHMENT_SIZE_BYTES)
 
     suspend fun readWithMetadata(
         uri: Uri,
