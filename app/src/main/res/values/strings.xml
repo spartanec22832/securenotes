@@ -1,6 +1,25 @@
 <resources>
     <string name="app_name">Secure Notes</string>
-    <string name="open_navigation_demo">Open demo</string>
-    <string name="navigation_demo_title">Navigation demo</string>
-    <string name="navigation_demo_back">Back</string>
+
+    <!-- Notes list -->
+    <string name="notes_title">Notes</string>
+    <string name="notes_empty_title">No notes yet</string>
+    <string name="notes_empty_subtitle">Create your first note to get started</string>
+    <string name="notes_error_title">Could not load notes</string>
+    <string name="notes_retry">Retry</string>
+    <string name="notes_create">Create note</string>
+    <string name="notes_create_content_description">Create note</string>
+    <string name="notes_protected_badge">Protected</string>
+    <string name="notes_favorite_badge">Favorite</string>
+    <string name="notes_untitled">Untitled</string>
+
+    <!-- Note detail -->
+    <string name="note_detail_title">Note</string>
+    <string name="note_detail_back">Back</string>
+    <string name="note_detail_protected_message">This note is protected. Re-authentication is required to view its content.</string>
+    <string name="note_detail_empty_body">Empty note</string>
+    <string name="note_detail_error">Could not open note</string>
+    <string name="note_detail_not_found">Note not found</string>
+    <string name="note_detail_loading">Loading…</string>
+    <string name="note_new_default_title">New note</string>
 </resources>

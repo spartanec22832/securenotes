@@ -1,97 +1,80 @@
 package com.sfedu.securenotes.app
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import com.sfedu.securenotes.R
+import androidx.navigation.navArgument
+import com.sfedu.securenotes.feature.notes.NoteDetailScreen
+import com.sfedu.securenotes.feature.notes.NoteDetailViewModel
+import com.sfedu.securenotes.feature.notes.NotesListScreen
+import com.sfedu.securenotes.feature.notes.NotesListViewModel
+import com.sfedu.securenotes.feature.notes.NotesRoutes
 import com.sfedu.securenotes.ui.theme.SecureNotesTheme
-
-private const val HOME_ROUTE = "home"
-private const val DEMO_ROUTE = "navigation-demo"
+import java.util.UUID
 
 @Composable
 internal fun SecureNotesApp() {
+    val context = LocalContext.current
+    val container = remember {
+        (context.applicationContext as SecureNotesApplication).container
+    }
     val navController = rememberNavController()
 
     SecureNotesTheme {
         Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
             NavHost(
                 navController = navController,
-                startDestination = HOME_ROUTE,
+                startDestination = NotesRoutes.LIST,
                 modifier = Modifier
                     .padding(innerPadding)
                     .consumeWindowInsets(innerPadding)
             ) {
-                composable(HOME_ROUTE) {
-                    HomeScreen(onOpenDemo = {
-                        navController.navigate(DEMO_ROUTE) {
-                            launchSingleTop = true
+                composable(NotesRoutes.LIST) {
+                    val listViewModel: NotesListViewModel = viewModel(
+                        factory = NotesListViewModel.Factory(container.ordinaryNoteUseCases)
+                    )
+                    NotesListScreen(
+                        viewModel = listViewModel,
+                        onOpenNote = { noteId ->
+                            navController.navigate(NotesRoutes.detail(noteId.toString())) {
+                                launchSingleTop = true
+                            }
                         }
-                    })
+                    )
                 }
-                composable(DEMO_ROUTE) {
-                    NavigationDemoScreen(onBack = {
-                        navController.popBackStack(HOME_ROUTE, inclusive = false)
-                    })
+                composable(
+                    route = NotesRoutes.DETAIL,
+                    arguments = listOf(
+                        navArgument(NotesRoutes.NOTE_ID_ARG) { type = NavType.StringType }
+                    )
+                ) { entry ->
+                    val noteId = UUID.fromString(
+                        entry.arguments?.getString(NotesRoutes.NOTE_ID_ARG)
+                    )
+                    val detailViewModel: NoteDetailViewModel = viewModel(
+                        factory = NoteDetailViewModel.Factory(
+                            noteId = noteId,
+                            ordinaryNoteUseCases = container.ordinaryNoteUseCases
+                        )
+                    )
+                    NoteDetailScreen(
+                        viewModel = detailViewModel,
+                        onBack = { navController.popBackStack() }
+                    )
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun HomeScreen(onOpenDemo: () -> Unit) {
-    NavigationPlaceholder(
-        title = stringResource(R.string.app_name),
-        actionLabel = stringResource(R.string.open_navigation_demo),
-        onAction = onOpenDemo
-    )
-}
-
-@Composable
-private fun NavigationDemoScreen(onBack: () -> Unit) {
-    NavigationPlaceholder(
-        title = stringResource(R.string.navigation_demo_title),
-        actionLabel = stringResource(R.string.navigation_demo_back),
-        onAction = onBack
-    )
-}
-
-@Composable
-private fun NavigationPlaceholder(title: String, actionLabel: String, onAction: () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.headlineSmall,
-            modifier = Modifier.semantics { heading() }
-        )
-        Button(onClick = onAction) {
-            Text(actionLabel)
         }
     }
 }
