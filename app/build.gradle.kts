@@ -82,8 +82,9 @@ dependencies {
     implementation("androidx.security:security-crypto-ktx:1.1.0-alpha06")
     implementation(libs.androidx.datastore.preferences)
 
+
     // Рендеринг Markdown в Compose
-    implementation("com.github.jeziellago:compose-markdown:0.5.0")
+    implementation("com.github.jeziellago:compose-markdown:0.5.5")
 
     // Зависимости для тестирования
     testImplementation(libs.junit)

@@ -1,25 +1,40 @@
 <resources>
-    <string name="app_name">Secure Notes</string>
+    <string name="app_name">SecureNotes</string>
 
-    <!-- Notes list -->
-    <string name="notes_title">Notes</string>
-    <string name="notes_empty_title">No notes yet</string>
-    <string name="notes_empty_subtitle">Create your first note to get started</string>
-    <string name="notes_error_title">Could not load notes</string>
-    <string name="notes_retry">Retry</string>
-    <string name="notes_create">Create note</string>
-    <string name="notes_create_content_description">Create note</string>
-    <string name="notes_protected_badge">Protected</string>
-    <string name="notes_favorite_badge">Favorite</string>
-    <string name="notes_untitled">Untitled</string>
+    <!-- Список заметок (SN-24) -->
+    <string name="notes_title">Заметки</string>
+    <string name="notes_create">Создать заметку</string>
+    <string name="notes_create_content_description">Создать заметку</string>
+    <string name="notes_empty_title">Заметок пока нет</string>
+    <string name="notes_empty_subtitle">Нажмите +, чтобы создать первую заметку</string>
+    <string name="notes_error_title">Не удалось загрузить заметки</string>
+    <string name="notes_retry">Повторить</string>
+    <string name="notes_untitled">Без названия</string>
+    <string name="notes_protected_badge">Защищённая</string>
+    <string name="notes_favorite_badge">Избранное</string>
 
-    <!-- Note detail -->
-    <string name="note_detail_title">Note</string>
-    <string name="note_detail_back">Back</string>
-    <string name="note_detail_protected_message">This note is protected. Re-authentication is required to view its content.</string>
-    <string name="note_detail_empty_body">Empty note</string>
-    <string name="note_detail_error">Could not open note</string>
-    <string name="note_detail_not_found">Note not found</string>
-    <string name="note_detail_loading">Loading…</string>
-    <string name="note_new_default_title">New note</string>
+    <!-- Экран заметки (SN-24) -->
+    <string name="note_detail_title">Заметка</string>
+    <string name="note_detail_back">Назад</string>
+    <string name="note_detail_edit">Редактировать</string>
+    <string name="note_detail_empty_body">Текст заметки пуст</string>
+    <string name="note_detail_protected_message">Заметка защищена. Требуется повторная аутентификация.</string>
+    <string name="note_detail_error">Не удалось открыть заметку</string>
+
+    <!-- Редактор Markdown (SN-25) -->
+    <string name="note_editor_title">Редактор заметки</string>
+    <string name="note_editor_edit">Редактировать</string>
+    <string name="note_editor_preview">Предпросмотр</string>
+    <string name="note_editor_save">Сохранить</string>
+    <string name="note_editor_back">Назад</string>
+    <string name="note_editor_title_hint">Заголовок</string>
+    <string name="note_editor_body_hint">Текст заметки (Markdown)</string>
+    <string name="note_editor_protected_message">Защищённые заметки нельзя редактировать без повторной аутентификации.</string>
+    <string name="note_editor_error_not_found">Заметка не найдена</string>
+    <string name="note_editor_error_conflict">Заметка была изменена. Обновите и попробуйте снова.</string>
+    <string name="note_editor_error_generic">Не удалось сохранить заметку</string>
+
+    <!-- Общие -->
+    <string name="retry">Повторить</string>
+    <string name="back">Назад</string>
 </resources>
