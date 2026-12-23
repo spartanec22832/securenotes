@@ -16,6 +16,8 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.sfedu.securenotes.feature.editor.NoteEditorScreen
+import com.sfedu.securenotes.feature.editor.NoteEditorViewModel
 import com.sfedu.securenotes.feature.notes.NoteDetailScreen
 import com.sfedu.securenotes.feature.notes.NoteDetailViewModel
 import com.sfedu.securenotes.feature.notes.NotesListScreen
@@ -54,6 +56,7 @@ internal fun SecureNotesApp() {
                         }
                     )
                 }
+
                 composable(
                     route = NotesRoutes.DETAIL,
                     arguments = listOf(
@@ -71,7 +74,34 @@ internal fun SecureNotesApp() {
                     )
                     NoteDetailScreen(
                         viewModel = detailViewModel,
-                        onBack = { navController.popBackStack() }
+                        onBack = { navController.popBackStack() },
+                        onEditNote = {
+                            navController.navigate(NotesRoutes.editor(noteId.toString())) {
+                                launchSingleTop = true
+                            }
+                        }
+                    )
+                }
+
+                composable(
+                    route = NotesRoutes.EDITOR,
+                    arguments = listOf(
+                        navArgument(NotesRoutes.NOTE_ID_ARG) { type = NavType.StringType }
+                    )
+                ) { entry ->
+                    val noteId = UUID.fromString(
+                        entry.arguments?.getString(NotesRoutes.NOTE_ID_ARG)
+                    )
+                    val editorViewModel: NoteEditorViewModel = viewModel(
+                        factory = NoteEditorViewModel.Factory(
+                            noteId = noteId,
+                            ordinaryNoteUseCases = container.ordinaryNoteUseCases
+                        )
+                    )
+                    NoteEditorScreen(
+                        viewModel = editorViewModel,
+                        onBack = { navController.popBackStack() },
+                        onSaved = { navController.popBackStack() }
                     )
                 }
             }

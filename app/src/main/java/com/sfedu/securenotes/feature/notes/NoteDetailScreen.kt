@@ -10,6 +10,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -35,7 +36,8 @@ import com.sfedu.securenotes.R
 @Composable
 internal fun NoteDetailScreen(
     viewModel: NoteDetailViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onEditNote: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
@@ -55,6 +57,14 @@ internal fun NoteDetailScreen(
                             contentDescription = stringResource(R.string.note_detail_back)
                         )
                     }
+                },
+                actions = {
+                    IconButton(onClick = onEditNote) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = stringResource(R.string.note_detail_edit)
+                        )
+                    }
                 }
             )
         }
@@ -70,7 +80,6 @@ internal fun NoteDetailScreen(
                     CircularProgressIndicator()
                 }
             }
-
             is NoteDetailUiState.Ordinary -> {
                 OrdinaryNoteContent(
                     title = state.title,
@@ -80,7 +89,6 @@ internal fun NoteDetailScreen(
                         .padding(innerPadding)
                 )
             }
-
             is NoteDetailUiState.ProtectedLocked -> {
                 ProtectedLockedContent(
                     title = state.title,
@@ -89,7 +97,6 @@ internal fun NoteDetailScreen(
                         .padding(innerPadding)
                 )
             }
-
             is NoteDetailUiState.Error -> {
                 ErrorDetailContent(
                     modifier = Modifier
@@ -133,22 +140,16 @@ private fun ProtectedLockedContent(
     modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = modifier.padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally
+        modifier = modifier.padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Icon(
-            imageVector = Icons.Default.Lock,
-            contentDescription = stringResource(R.string.notes_protected_badge),
-            tint = MaterialTheme.colorScheme.primary
-        )
         Text(
             text = title.ifBlank { stringResource(R.string.notes_untitled) },
             style = MaterialTheme.typography.headlineSmall
         )
         Text(
             text = stringResource(R.string.note_detail_protected_message),
-            style = MaterialTheme.typography.bodyMedium
+            style = MaterialTheme.typography.bodyLarge
         )
     }
 }
@@ -160,19 +161,16 @@ private fun ErrorDetailContent(
     onBack: () -> Unit
 ) {
     Column(
-        modifier = modifier.padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        modifier = modifier.padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(
-            text = stringResource(R.string.note_detail_error),
-            style = MaterialTheme.typography.headlineSmall
-        )
+        Text(text = stringResource(R.string.note_detail_error))
         Button(onClick = onRetry) {
-            Text(stringResource(R.string.notes_retry))
+            Text(stringResource(R.string.retry))
         }
         Button(onClick = onBack) {
-            Text(stringResource(R.string.note_detail_back))
+            Text(stringResource(R.string.back))
         }
     }
 }
